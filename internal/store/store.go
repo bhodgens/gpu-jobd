@@ -219,54 +219,5 @@ func (s *sqliteStore) Close() error {
 	return s.db.Close()
 }
 
-// ------------------------------------------------- stubs (leaf 02-store)
-
-func notImplemented(op string) error { return fmt.Errorf("store: %s not implemented", op) }
-
-func (s *sqliteStore) UpsertHost(h Host) (int64, error) { return 0, notImplemented("UpsertHost") }
-func (s *sqliteStore) GetHost(name string) (*Host, error) {
-	return nil, notImplemented("GetHost")
-}
-func (s *sqliteStore) ListHosts() ([]Host, error) { return nil, notImplemented("ListHosts") }
-func (s *sqliteStore) SetHostState(name, state string, ts int64) error {
-	return notImplemented("SetHostState")
-}
-func (s *sqliteStore) UpsertDevice(d Device) (int64, error) { return 0, notImplemented("UpsertDevice") }
-func (s *sqliteStore) ListDevices() ([]Device, error)       { return nil, notImplemented("ListDevices") }
-func (s *sqliteStore) SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary string, ts int64) error {
-	return notImplemented("SetDeviceProbe")
-}
-func (s *sqliteStore) CreateJob(j Job) (int64, error) { return 0, notImplemented("CreateJob") }
-func (s *sqliteStore) GetJob(id int64) (*Job, error)  { return nil, notImplemented("GetJob") }
-func (s *sqliteStore) ListJobs(state, queue string) ([]Job, error) {
-	return nil, notImplemented("ListJobs")
-}
-func (s *sqliteStore) QueueFront(queue string) ([]Job, error) {
-	return nil, notImplemented("QueueFront")
-}
-func (s *sqliteStore) Reorder(jobID, position int64, actor string, ts int64) error {
-	return notImplemented("Reorder")
-}
-func (s *sqliteStore) TransitionJob(id int64, from, to string, ts int64, mutators ...func(*Job)) error {
-	return notImplemented("TransitionJob")
-}
-func (s *sqliteStore) CreateLease(l Lease) (int64, error) { return 0, notImplemented("CreateLease") }
-func (s *sqliteStore) ReleaseLease(id int64, to string, ts int64) error {
-	return notImplemented("ReleaseLease")
-}
-func (s *sqliteStore) ActiveLeases() ([]Lease, error)  { return nil, notImplemented("ActiveLeases") }
-func (s *sqliteStore) SetFence(f Fence) (int64, error) { return 0, notImplemented("SetFence") }
-func (s *sqliteStore) ClearFence(id int64, ts int64) error {
-	return notImplemented("ClearFence")
-}
-func (s *sqliteStore) ActiveFences() ([]Fence, error) { return nil, notImplemented("ActiveFences") }
-func (s *sqliteStore) AddEvent(e Event) error         { return notImplemented("AddEvent") }
-func (s *sqliteStore) EventsFor(entityType string, entityID int64) ([]Event, error) {
-	return nil, notImplemented("EventsFor")
-}
-func (s *sqliteStore) AddDurationSample(sig string, durS int64, jobID int64, ts int64) error {
-	return notImplemented("AddDurationSample")
-}
-func (s *sqliteStore) DurationMedian(sig string) (*float64, error) {
-	return nil, notImplemented("DurationMedian")
-}
+// ------------------------------------------------- (leaf 02-store methods
+// live in fleet.go, jobs.go, leases.go, events.go)
