@@ -1,0 +1,613 @@
+// Package scheduler implements contract C3: the admission engine over the
+// C1 store and C2 transport seams (leaf 03-scheduler/01-core.md).
+//
+// AdmitOnce walks each queue in FIFO order, admits jobs that fit (VRAM,
+// fences, max_concurrent, leases, host pin), applies the backfill guard,
+// and records store_decision events with stable reason strings.
+// PollOnce launches admitted jobs, polls running ones to a terminal state,
+// and records duration samples for signature-based ETA.
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"gpu-jobd/internal/store"
+	"gpu-jobd/internal/transport"
+)
+
+// Options tunes the scheduler loop. Zero values are replaced with the
+// documented defaults by New.
+type Options struct {
+	ProbeIntervalS int
+	PollIntervalS  int
+	GraceTermS     int
+	Backfill       bool
+}
+
+// Blocker describes one job standing between a queued job and the front of
+// its queue, with an estimate of its remaining runtime.
+type Blocker struct {
+	JobID         int64
+	EstRemainingS int64
+}
+
+// Estimate is the ETA projection for a queued job (02-gates-eta lands the
+// real computation; the zero value is a compiling stub for now).
+type Estimate struct {
+	Position        int
+	QueueDepth      int
+	Blockers        []Blocker
+	ProjectedStartS *int64
+}
+
+// Scheduler is the C3 admission engine. It holds only interfaces.
+type Scheduler struct {
+	st  store.Store
+	tp  transport.Transport
+	opt Options
+
+	// why records the last admission-refusal reason per job from the
+	// stable fit-related set ("no_fit", "fenced", "blocked_by_lease").
+	// Gate reasons (not_before, depends_on) are intentionally not
+	// recorded here; 02-gates-eta owns that surface.
+	why map[int64]string
+}
+
+// New returns a Scheduler over st and tp, applying option defaults.
+func New(st store.Store, tp transport.Transport, opts Options) *Scheduler {
+	if opts.ProbeIntervalS <= 0 {
+		opts.ProbeIntervalS = 60
+	}
+	if opts.PollIntervalS <= 0 {
+		opts.PollIntervalS = 5
+	}
+	if opts.GraceTermS <= 0 {
+		opts.GraceTermS = 10
+	}
+	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string)}
+}
+
+// Estimate is a compiling stub; 02-gates-eta.md implements the real
+// position/blocker/projected-start computation.
+func (s *Scheduler) Estimate(jobID int64) (Estimate, error) {
+	return Estimate{}, nil
+}
+
+// WhyNotScheduled returns the last recorded refusal reason for jobID, or ""
+// when the job has no recorded fit refusal. The full gate-reason surface is
+// implemented by 02-gates-eta.md.
+func (s *Scheduler) WhyNotScheduled(jobID int64) (string, error) {
+	return s.why[jobID], nil
+}
+
+// logDirRoot is overridable for tests; production uses ~/.gpu-jobd/logs.
+var logDirRoot = func() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), ".gpu-jobd", "logs")
+	}
+	return filepath.Join(home, ".gpu-jobd", "logs")
+}
+
+// logPathFor composes the documented log path for a job:
+// ~/.gpu-jobd/logs/<jobid>.log (done marker: <log>.done).
+func logPathFor(jobID int64) string {
+	return filepath.Join(logDirRoot(), fmt.Sprintf("%d.log", jobID))
+}
+
+// RegisterHost upserts the host row, probes it once via the transport,
+// upserts one gpu device per DeviceReport plus a cpu_pool device, and marks
+// the host up.
+func (s *Scheduler) RegisterHost(h store.Host) error {
+	id, err := s.st.UpsertHost(h)
+	if err != nil {
+		return fmt.Errorf("scheduler: RegisterHost(%s): %w", h.Name, err)
+	}
+	now := time.Now().Unix()
+	ref := transport.HostRef{Name: h.Name, SSHTarget: h.SSHTarget, Port: h.SSHPort}
+	inv, err := s.tp.Probe(context.Background(), ref)
+	if err != nil {
+		_ = s.st.SetHostState(h.Name, "unreachable", now)
+		return fmt.Errorf("scheduler: RegisterHost(%s): probe: %w", h.Name, err)
+	}
+	for _, r := range inv.Devices {
+		vramTotal := r.VRAMTotalMB
+		vramFree := r.VRAMFreeMB
+		if _, err := s.st.UpsertDevice(store.Device{
+			HostID:      id,
+			DeviceKey:   r.Key,
+			Kind:        "gpu",
+			Model:       r.Model,
+			Runtime:     r.Runtime,
+			VRAMTotalMB: vramTotal,
+			VRAMFreeMB:  vramFree,
+			State:       "ok",
+		}); err != nil {
+			return fmt.Errorf("scheduler: RegisterHost(%s): device %s: %w", h.Name, r.Key, err)
+		}
+	}
+	cpuCores := int64(inv.CPUCores)
+	memTotal := inv.MemTotalMB
+	if _, err := s.st.UpsertDevice(store.Device{
+		HostID:     id,
+		DeviceKey:  "cpu",
+		Kind:       "cpu_pool",
+		CPUCores:   &cpuCores,
+		MemTotalMB: &memTotal,
+		State:      "ok",
+	}); err != nil {
+		return fmt.Errorf("scheduler: RegisterHost(%s): cpu_pool: %w", h.Name, err)
+	}
+	return s.st.SetHostState(h.Name, "up", now)
+}
+
+// fleet is the point-in-time placement view: devices grouped by host with
+// occupancy from admitted/running jobs and active held leases.
+type fleet struct {
+	hosts  []store.Host
+	byHost map[int64][]store.Device // host id -> gpu devices (store order)
+	fenced map[string]bool          // ext_id -> fenced
+	jobUse map[string]int           // ext_id -> admitted+running job count
+	lease  map[string]bool          // ext_id -> under an active held lease
+}
+
+func (s *Scheduler) loadFleet() (*fleet, error) {
+	f := &fleet{
+		byHost: make(map[int64][]store.Device),
+		fenced: make(map[string]bool),
+		jobUse: make(map[string]int),
+		lease:  make(map[string]bool),
+	}
+	hosts, err := s.st.ListHosts()
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: ListHosts: %w", err)
+	}
+	for _, h := range hosts {
+		if h.State == "up" {
+			f.hosts = append(f.hosts, h)
+		}
+	}
+	sort.Slice(f.hosts, func(i, j int) bool { return f.hosts[i].ID < f.hosts[j].ID })
+
+	devices, err := s.st.ListDevices()
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: ListDevices: %w", err)
+	}
+	for _, d := range devices {
+		if d.Kind == "gpu" {
+			f.byHost[d.HostID] = append(f.byHost[d.HostID], d)
+		}
+		if d.Fenced {
+			f.fenced[d.ExtID] = true
+		}
+	}
+	fences, err := s.st.ActiveFences()
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: ActiveFences: %w", err)
+	}
+	for _, fence := range fences {
+		for _, ext := range fence.DeviceIDs {
+			f.fenced[ext] = true
+		}
+	}
+	leases, err := s.st.ActiveLeases()
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: ActiveLeases: %w", err)
+	}
+	for _, l := range leases {
+		for _, ext := range l.DeviceIDs {
+			f.lease[ext] = true
+		}
+	}
+	// Occupancy from live job placements (point-in-time accounting).
+	for _, state := range []string{"admitted", "running"} {
+		jobs, err := s.st.ListJobs(state, "")
+		if err != nil {
+			return nil, fmt.Errorf("scheduler: ListJobs(%s): %w", state, err)
+		}
+		for _, j := range jobs {
+			for _, ext := range j.DeviceIDs {
+				f.jobUse[ext]++
+			}
+		}
+	}
+	return f, nil
+}
+
+// placeable reports whether device d can take another job right now.
+func (f *fleet) placeable(d store.Device) bool {
+	if f.fenced[d.ExtID] {
+		return false
+	}
+	if f.lease[d.ExtID] {
+		return false
+	}
+	return f.jobUse[d.ExtID] < d.MaxConcurrent
+}
+
+// hostTagsMatch reports whether the host can satisfy the job's tag
+// requirements (union of host tags).
+func hostTagsMatch(h store.Host, want []string) bool {
+	for _, w := range want {
+		found := false
+		for _, t := range h.Tags {
+			if t == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// fitOutcome is the result of a placement search for one job.
+type fitOutcome struct {
+	hostID    int64
+	devices   []string
+	placeable bool
+	// diagnostics for reason classification:
+	sawFenced bool // viable-by-VRAM device exists but is fenced
+	sawLeased bool // viable-by-VRAM device exists but is leased/at max_concurrent
+}
+
+// fit searches the fleet for gpus free devices satisfying the job. A nil
+// result with diagnostics yields a stable refusal reason.
+func (f *fleet) fit(j *store.Job) fitOutcome {
+	var out fitOutcome
+	need := j.Req.GPUs
+	if need <= 0 {
+		need = 0
+	}
+	if need == 0 {
+		// CPU-only jobs are not placed on gpu devices; admit on the first
+		// up host without device placement (v1 scope: gpu queue).
+		for _, h := range f.hosts {
+			if j.Req.HostPin == "" || j.Req.HostPin == h.Name {
+				out.hostID = h.ID
+				out.placeable = true
+				return out
+			}
+		}
+		out.sawLeased = len(f.hosts) > 0
+		return out
+	}
+	for _, h := range f.hosts {
+		if j.Req.HostPin != "" && j.Req.HostPin != h.Name {
+			continue
+		}
+		if !hostTagsMatch(h, j.Req.Tags) {
+			continue
+		}
+		var freeForJob []string
+		for _, d := range f.byHost[h.ID] {
+			vramOK := d.VRAMFreeMB == nil || *d.VRAMFreeMB >= j.Req.VRAMEachMB
+			if !vramOK {
+				continue
+			}
+			// Viable by VRAM: classify why it is not placeable.
+			switch {
+			case f.fenced[d.ExtID]:
+				out.sawFenced = true
+			case f.lease[d.ExtID] || f.jobUse[d.ExtID] >= d.MaxConcurrent:
+				out.sawLeased = true
+			default:
+				freeForJob = append(freeForJob, d.ExtID)
+			}
+			if len(freeForJob) >= need {
+				out.hostID = h.ID
+				out.devices = freeForJob[:need]
+				out.placeable = true
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// estSeconds returns the job's estimated duration: EstDurationS, else the
+// median duration sample for its signature, else 3600.
+func (s *Scheduler) estSeconds(j *store.Job) int64 {
+	if j.EstDurationS != nil {
+		return *j.EstDurationS
+	}
+	if j.Signature != "" {
+		if med, err := s.st.DurationMedian(j.Signature); err == nil && med != nil {
+			return int64(*med)
+		}
+	}
+	return 3600
+}
+
+// recordDecision emits a store_decision event for job id with a reason.
+func (s *Scheduler) recordDecision(now int64, jobID int64, reason string) {
+	_ = s.st.AddEvent(store.Event{
+		Ts:         now,
+		Actor:      "scheduler",
+		Type:       "store_decision",
+		EntityType: "job",
+		EntityID:   jobID,
+		Detail:     map[string]any{"reason": reason},
+	})
+}
+
+// AdmitOnce walks every queue in FIFO order, admitting jobs that fit. A job
+// that cannot fit becomes the queue's blocker; later jobs backfill past it
+// only when they fit and their estimate finishes before the blocker's
+// projected start. Returns the admitted job ids.
+func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
+	queues, err := s.queuedQueues()
+	if err != nil {
+		return nil, err
+	}
+	f, err := s.loadFleet()
+	if err != nil {
+		return nil, err
+	}
+
+	var admitted []int64
+	for _, q := range queues {
+		jobs, err := s.st.QueueFront(q)
+		if err != nil {
+			return nil, fmt.Errorf("scheduler: QueueFront(%q): %w", q, err)
+		}
+		blockerRemaining := (*int64)(nil) // est remaining of first fit-blocked job
+		for i := range jobs {
+			j := &jobs[i]
+
+			// Gate checks (hold position; never become blockers).
+			if j.NotBefore != nil && now < *j.NotBefore {
+				s.recordDecision(now, j.ID, "not_before")
+				continue
+			}
+			if ok, err := s.dependenciesMet(j); err != nil {
+				return nil, err
+			} else if !ok {
+				s.recordDecision(now, j.ID, "depends_on")
+				continue
+			}
+
+			out := f.fit(j)
+			if !out.placeable {
+				reason := "no_fit"
+				switch {
+				case out.sawFenced:
+					reason = "fenced"
+				case out.sawLeased:
+					reason = "blocked_by_lease"
+				}
+				s.why[j.ID] = reason
+				s.recordDecision(now, j.ID, reason)
+				// A fence is an administrative hold with no projected
+				// start; it holds the line but does not suppress
+				// backfill. Capacity/lease blockers do.
+				if blockerRemaining == nil && reason != "fenced" {
+					rem := s.estSeconds(j)
+					blockerRemaining = &rem
+				}
+				continue
+			}
+
+			// Backfill guard: past a blocked head, admit only if this job
+			// finishes before the blocker's projected start.
+			if blockerRemaining != nil {
+				est := s.estSeconds(j)
+				if !s.opt.Backfill || est >= *blockerRemaining {
+					s.why[j.ID] = "no_fit"
+					s.recordDecision(now, j.ID, "no_fit")
+					continue
+				}
+			}
+
+			if err := s.admitJob(j, out, now); err != nil {
+				return nil, err
+			}
+			for _, ext := range out.devices {
+				f.jobUse[ext]++
+			}
+			admitted = append(admitted, j.ID)
+		}
+	}
+	return admitted, nil
+}
+
+// queuedQueues returns the distinct queue names holding queued jobs.
+func (s *Scheduler) queuedQueues() ([]string, error) {
+	jobs, err := s.st.ListJobs("queued", "")
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: ListJobs(queued): %w", err)
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, j := range jobs {
+		if !seen[j.Queue] {
+			seen[j.Queue] = true
+			out = append(out, j.Queue)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// terminalStates is the set of job states that satisfy depends_on.
+var terminalStates = map[string]bool{
+	"done": true, "failed": true, "canceled": true, "preempted": true, "timed_out": true,
+}
+
+// dependenciesMet reports whether every depends_on target of j has reached
+// a terminal state.
+func (s *Scheduler) dependenciesMet(j *store.Job) (bool, error) {
+	if j.DependsOn == nil {
+		return true, nil
+	}
+	dep, err := s.st.GetJob(*j.DependsOn)
+	if err != nil {
+		return false, fmt.Errorf("scheduler: dependency %d of job %d: %w", *j.DependsOn, j.ID, err)
+	}
+	return terminalStates[dep.State], nil
+}
+
+// admitJob transitions queued->admitted with host/device/log mutators and
+// emits job_admitted + store_decision events. The transport launch happens
+// later in PollOnce, strictly after this transition commits.
+func (s *Scheduler) admitJob(j *store.Job, out fitOutcome, now int64) error {
+	hostID := out.hostID
+	deviceIDs := out.devices
+	logPath := logPathFor(j.ID)
+	err := s.st.TransitionJob(j.ID, "queued", "admitted", now,
+		func(m *store.Job) {
+			m.HostID = &hostID
+			m.DeviceIDs = deviceIDs
+			m.LogPath = logPath
+		})
+	if err != nil {
+		return fmt.Errorf("scheduler: admit job %d: %w", j.ID, err)
+	}
+	_ = s.st.AddEvent(store.Event{
+		Ts: now, Actor: "scheduler", Type: "job_admitted",
+		EntityType: "job", EntityID: j.ID,
+		Detail: map[string]any{"host_id": hostID, "devices": deviceIDs},
+	})
+	s.recordDecision(now, j.ID, "admitted")
+	return nil
+}
+
+// hostRefByID maps host ids to transport refs from the current fleet.
+func (s *Scheduler) hostRefByID() (map[int64]transport.HostRef, error) {
+	hosts, err := s.st.ListHosts()
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: ListHosts: %w", err)
+	}
+	out := make(map[int64]transport.HostRef, len(hosts))
+	for _, h := range hosts {
+		out[h.ID] = transport.HostRef{Name: h.Name, SSHTarget: h.SSHTarget, Port: h.SSHPort}
+	}
+	return out, nil
+}
+
+// PollOnce advances the lifecycle: launches admitted jobs (transport launch
+// strictly after the queued->admitted commit in AdmitOnce), polls running
+// jobs to a terminal state, and records duration samples.
+func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
+	refs, err := s.hostRefByID()
+	if err != nil {
+		return err
+	}
+
+	// Launch admitted jobs: admitted -> running with pid + started_at.
+	pending, err := s.st.ListJobs("admitted", "")
+	if err != nil {
+		return fmt.Errorf("scheduler: ListJobs(admitted): %w", err)
+	}
+	for i := range pending {
+		j := &pending[i]
+		ref, ok := refs[*j.HostID]
+		if !ok {
+			return fmt.Errorf("scheduler: launch job %d: host %d unknown", j.ID, *j.HostID)
+		}
+		cmd := strings.Join(j.Command, " ")
+		pid, err := s.tp.Launch(ctx, ref, cmd, j.LogPath)
+		if err != nil {
+			return fmt.Errorf("scheduler: launch job %d on %s: %w", j.ID, ref.Name, err)
+		}
+		startedAt := now
+		err = s.st.TransitionJob(j.ID, "admitted", "running", now,
+			func(m *store.Job) {
+				m.RemotePID = &pid
+				m.StartedAt = &startedAt
+			})
+		if err != nil {
+			return fmt.Errorf("scheduler: running transition job %d: %w", j.ID, err)
+		}
+		_ = s.st.AddEvent(store.Event{
+			Ts: now, Actor: "scheduler", Type: "job_started",
+			EntityType: "job", EntityID: j.ID,
+			Detail: map[string]any{"pid": pid, "host": ref.Name},
+		})
+	}
+
+	// Poll running jobs: exited -> done/failed + sample; gone -> failed.
+	running, err := s.st.ListJobs("running", "")
+	if err != nil {
+		return fmt.Errorf("scheduler: ListJobs(running): %w", err)
+	}
+	for i := range running {
+		j := &running[i]
+		if j.RemotePID == nil || j.HostID == nil {
+			continue
+		}
+		ref, ok := refs[*j.HostID]
+		if !ok {
+			return fmt.Errorf("scheduler: poll job %d: host %d unknown", j.ID, *j.HostID)
+		}
+		donePath := j.LogPath + ".done"
+		rt, err := s.tp.Poll(ctx, ref, *j.RemotePID, donePath)
+		if err != nil {
+			return fmt.Errorf("scheduler: poll job %d: %w", j.ID, err)
+		}
+		switch rt.Status {
+		case "exited":
+			code := 0
+			if rt.ExitCode != nil {
+				code = *rt.ExitCode
+			}
+			to := "done"
+			if code != 0 {
+				to = "failed"
+			}
+			endedAt := now
+			err := s.st.TransitionJob(j.ID, "running", to, now,
+				func(m *store.Job) {
+					m.ExitCode = &code
+					m.EndedAt = &endedAt
+				})
+			if err != nil {
+				return fmt.Errorf("scheduler: %s transition job %d: %w", to, j.ID, err)
+			}
+			_ = s.st.AddEvent(store.Event{
+				Ts: now, Actor: "scheduler", Type: "job_ended",
+				EntityType: "job", EntityID: j.ID,
+				Detail: map[string]any{"state": to, "exit_code": code},
+			})
+			s.recordSample(j, now)
+		case "gone":
+			err := s.st.TransitionJob(j.ID, "running", "failed", now)
+			if err != nil {
+				return fmt.Errorf("scheduler: orphan transition job %d: %w", j.ID, err)
+			}
+			_ = s.st.AddEvent(store.Event{
+				Ts: now, Actor: "scheduler", Type: "job_failed",
+				EntityType: "job", EntityID: j.ID,
+				Detail: map[string]any{"reason": "orphaned"},
+			})
+		case "running":
+			// untouched
+		}
+	}
+	return nil
+}
+
+// recordSample records a duration sample for a finished job:
+// duration = ended - started (job signature only, skipped when empty).
+func (s *Scheduler) recordSample(j *store.Job, now int64) {
+	if j.Signature == "" {
+		return
+	}
+	start := now
+	if j.StartedAt != nil {
+		start = *j.StartedAt
+	}
+	dur := now - start
+	if dur < 0 {
+		dur = 0
+	}
+	_ = s.st.AddDurationSample(j.Signature, dur, j.ID, now)
+}
