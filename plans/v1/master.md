@@ -260,10 +260,10 @@ Output: APPROVED or a list of specific gaps.
 
 | Child | Status | Iterations | Review Notes |
 |-------|--------|------------|-------------|
-| 01-store/00T-store-tests.md | TESTS_IN_PROGRESS | 0 | dispatched sa-0-f685a9ea |
+| 01-store/00T-store-tests.md | TESTS_VALIDATED | 1 | validated in-session vs F1-F4; committed |
 | 01-store/01-schema-and-migrate.md | PENDING | 0 | |
 | 01-store/02-store.md | PENDING | 0 | |
-| 02-transport/00T-transport-tests.md | TESTS_IN_PROGRESS | 0 | dispatched sa-1-bed87d43 |
+| 02-transport/00T-transport-tests.md | TESTS_VALIDATED | 1 | validated vs F5-F6; committed |
 | 02-transport/01-ssh-transport.md | PENDING | 0 | |
 | 02-transport/02-probes.md | PENDING | 0 | |
 | 03-scheduler/00T-scheduler-tests.md | PENDING | 0 | |
