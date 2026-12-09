@@ -262,11 +262,11 @@ Output: APPROVED or a list of specific gaps.
 |-------|--------|------------|-------------|
 | 01-store/00T-store-tests.md | TESTS_VALIDATED | 1 | validated in-session vs F1-F4; committed |
 | 01-store/01-schema-and-migrate.md | REVIEWED | 1 | build+vet green; F1 partial-green verified (stubs expected until 02) |
-| 01-store/02-store.md | IN_PROGRESS | 0 | dispatched sa-0-08d1b171 (wave C) |
+| 01-store/02-store.md | REVIEWED | 1 | F1-F4 all GREEN, gate untouched, CAS single-statement verified |
 | 02-transport/00T-transport-tests.md | TESTS_VALIDATED | 1 | validated vs F5-F6; committed |
 | 02-transport/01-ssh-transport.md | REVIEWED | 1 | F5 all GREEN, live tests skip, gate untouched |
-| 02-transport/02-probes.md | IN_PROGRESS | 0 | dispatched sa-1-3e9f8c83 (wave C) |
-| 03-scheduler/00T-scheduler-tests.md | TESTS_IN_PROGRESS | 0 | dispatched sa-2-93cf8c73 (wave C) |
+| 02-transport/02-probes.md | REVIEWED | 1 | F6 all GREEN; meminfo kB x1024 deviation recorded (parser contract kept) |
+| 03-scheduler/00T-scheduler-tests.md | TESTS_VALIDATED | 1 | validated vs F7-F10; committed RED |
 | 03-scheduler/01-core.md | PENDING | 0 | |
 | 03-scheduler/02-gates-eta.md | PENDING | 0 | |
 | 04-api/00T-api-tests.md | PENDING | 0 | |
