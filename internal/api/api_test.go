@@ -299,6 +299,7 @@ func TestMoveEndpoint(t *testing.T) {
 
 	j1 := submitOK(t, ts.URL, "move-key-1")
 	j2 := submitOK(t, ts.URL, "move-key-2")
+	_ = j1 // RED-gate reservation; F11 consumes j2 only (leaf 00T)
 
 	code, _ := postJSON(t, fmt.Sprintf("%s/v1/jobs/%d/move", ts.URL, j2),
 		map[string]any{"position": 1, "actor": "hermes-test"})
@@ -561,6 +562,7 @@ func TestEventsInJobView(t *testing.T) {
 
 	j1 := submitOK(t, ts.URL, "events-key-1")
 	j2 := submitOK(t, ts.URL, "events-key-2")
+	_ = j1 // RED-gate reservation; F11 consumes j2 only (leaf 00T)
 
 	code, _ := postJSON(t, fmt.Sprintf("%s/v1/jobs/%d/move", ts.URL, j2),
 		map[string]any{"position": 1, "actor": "hermes-test"})

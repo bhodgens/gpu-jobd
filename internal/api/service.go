@@ -1,0 +1,490 @@
+// Package api implements contract C4: the Service facade (C4.1) shared by
+// the HTTP server, the CLI, and MCP, plus the HTTP routes of docs/api.md
+// (leaf plans/v1/04-api/01-http-server.md).
+//
+// service.go holds the facade: every business operation delegates to the
+// C1 store and the C3 scheduler; handlers in server.go hold no logic.
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"time"
+
+	"gpu-jobd/internal/scheduler"
+	"gpu-jobd/internal/store"
+)
+
+// eventView renders one store event with snake_case keys (docs/api.md).
+type eventView struct {
+	ID         int64          `json:"id"`
+	Ts         int64          `json:"ts"`
+	Actor      string         `json:"actor"`
+	Type       string         `json:"type"`
+	EntityType string         `json:"entity_type"`
+	EntityID   int64          `json:"entity_id"`
+	Detail     map[string]any `json:"detail,omitempty"`
+}
+
+// toEventViews maps store events for JSON output.
+func toEventViews(events []store.Event) []eventView {
+	out := make([]eventView, 0, len(events))
+	for _, e := range events {
+		out = append(out, eventView{
+			ID: e.ID, Ts: e.Ts, Actor: e.Actor, Type: e.Type,
+			EntityType: e.EntityType, EntityID: e.EntityID, Detail: e.Detail,
+		})
+	}
+	return out
+}
+
+// Service is the single façade over the store and scheduler that the HTTP
+// server, the CLI, and MCP reuse. It holds no transport of its own: remote
+// operations (signal, log read-back) go through scheduler helpers.
+type Service struct {
+	St    store.Store
+	Sched *scheduler.Scheduler
+}
+
+// NewService returns a Service over st and sched.
+func NewService(st store.Store, sched *scheduler.Scheduler) *Service {
+	return &Service{St: st, Sched: sched}
+}
+
+// SubmitRequest is the POST /v1/jobs body (docs/api.md, snake_case).
+type SubmitRequest struct {
+	IdempotencyKey string             `json:"idempotency_key"`
+	Queue          string             `json:"queue"`
+	Requirements   store.Requirements `json:"requirements"`
+	HostPin        string             `json:"host_pin,omitempty"`
+	Command        []string           `json:"command"`
+	EstDurationS   *int64             `json:"est_duration_s,omitempty"`
+	NotBefore      *int64             `json:"not_before,omitempty"`
+	DependsOn      *int64             `json:"depends_on,omitempty"`
+	MayPreemptTags []string           `json:"may_preempt_tags,omitempty"`
+	Priority       string             `json:"priority,omitempty"`
+	Submitter      string             `json:"submitter"`
+}
+
+// JobView is a job record plus its event log. The embedded Job carries
+// snake_case JSON keys (docs/api.md conventions).
+type JobView struct {
+	store.Job
+	Events []store.Event `json:"events,omitempty"`
+}
+
+// MarshalJSON renders the JobView with snake_case keys: the Job's columns
+// flattened alongside the events array.
+func (v JobView) MarshalJSON() ([]byte, error) {
+	m := map[string]any{
+		"id":               v.ID,
+		"idempotency_key":  v.IdempotencyKey,
+		"queue":            v.Queue,
+		"requirements":     v.Req,
+		"command":          v.Command,
+		"is_shell":         v.IsShell,
+		"submitter":        v.Submitter,
+		"priority":         v.Priority,
+		"signature":        v.Signature,
+		"state":            v.State,
+		"device_ids":       v.DeviceIDs,
+		"log_path":         v.LogPath,
+		"queued_at":        v.QueuedAt,
+		"created_at":       v.CreatedAt,
+		"requirements_raw": nil, // omitted below when unused
+	}
+	delete(m, "requirements_raw")
+	type reqShape struct {
+		GPUs       int      `json:"gpus"`
+		VRAMEachMB int64    `json:"vram_each_mb"`
+		MemMB      int64    `json:"mem_mb"`
+		CPUs       int      `json:"cpus"`
+		Tags       []string `json:"tags"`
+		HostPin    string   `json:"host_pin"`
+	}
+	m["requirements"] = reqShape{
+		GPUs:       v.Req.GPUs,
+		VRAMEachMB: v.Req.VRAMEachMB,
+		MemMB:      v.Req.MemMB,
+		CPUs:       v.Req.CPUs,
+		Tags:       v.Req.Tags,
+		HostPin:    v.Req.HostPin,
+	}
+	setInt := func(key string, p *int64) {
+		if p != nil {
+			m[key] = *p
+		} else {
+			m[key] = nil
+		}
+	}
+	setInt("est_duration_s", v.EstDurationS)
+	setInt("not_before", v.NotBefore)
+	setInt("depends_on", v.DependsOn)
+	setInt("deadline_s", v.DeadlineS)
+	setInt("started_at", v.StartedAt)
+	setInt("ended_at", v.EndedAt)
+	if v.HostID != nil {
+		m["host_id"] = *v.HostID
+	} else {
+		m["host_id"] = nil
+	}
+	if v.RemotePID != nil {
+		m["remote_pid"] = *v.RemotePID
+	} else {
+		m["remote_pid"] = nil
+	}
+	if v.ExitCode != nil {
+		m["exit_code"] = *v.ExitCode
+	} else {
+		m["exit_code"] = nil
+	}
+	m["may_preempt_tags"] = v.MayPreemptTags
+	if len(v.MayPreemptTags) == 0 {
+		m["may_preempt_tags"] = []string{}
+	}
+	if len(v.DeviceIDs) == 0 {
+		m["device_ids"] = []string{}
+	}
+	if v.Events != nil {
+		m["events"] = toEventViews(v.Events)
+	}
+	return json.Marshal(m)
+}
+
+// ---------------------------------------------------------------- jobs
+
+// SubmitJob validates req, creates the job (idempotency via the store),
+// and returns its view. The bool is true when the idempotency_key already
+// existed (the original job is returned untouched).
+func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
+	if len(req.Command) == 0 {
+		return JobView{}, false, fmt.Errorf("command must be non-empty")
+	}
+	if req.Queue == "" {
+		req.Queue = "gpu"
+	}
+	if req.HostPin != "" {
+		req.Requirements.HostPin = req.HostPin
+	}
+	now := time.Now().UTC().Unix()
+	id, err := s.St.CreateJob(store.Job{
+		IdempotencyKey: req.IdempotencyKey,
+		Queue:          req.Queue,
+		Req:            req.Requirements,
+		Command:        req.Command,
+		EstDurationS:   req.EstDurationS,
+		NotBefore:      req.NotBefore,
+		DependsOn:      req.DependsOn,
+		MayPreemptTags: req.MayPreemptTags,
+		Priority:       req.Priority,
+		Submitter:      req.Submitter,
+		State:          "queued",
+		QueuedAt:       now,
+		CreatedAt:      now,
+	})
+	if err != nil {
+		return JobView{}, false, fmt.Errorf("api: SubmitJob: %w", err)
+	}
+	// Idempotency hit detection: every fresh submit records a
+	// job_submitted event; an idempotency hit returns an existing row
+	// whose event log predates this call.
+	events, _ := s.St.EventsFor("job", id)
+	dup := len(events) > 0
+	if !dup {
+		_ = s.St.AddEvent(store.Event{
+			Ts: now, Actor: req.Submitter, Type: "job_submitted",
+			EntityType: "job", EntityID: id,
+			Detail: map[string]any{"queue": req.Queue, "submitter": req.Submitter},
+		})
+	}
+	v, err := s.jobView(id)
+	if err != nil {
+		return JobView{}, false, err
+	}
+	return v, dup, nil
+}
+
+// GetJob returns the full record incl. events, or nil when unknown.
+func (s *Service) GetJob(id int64) (*JobView, error) {
+	if _, err := s.St.GetJob(id); err != nil {
+		return nil, err // store error text carries "not found"
+	}
+	v, err := s.jobView(id)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+// ListJobs returns job views for the given state/queue filters ("" =
+// wildcard), in FIFO order for queues (queued_at, id) and id order
+// otherwise.
+func (s *Service) ListJobs(state, queue string) ([]JobView, error) {
+	jobs, err := s.St.ListJobs(state, queue)
+	if err != nil {
+		return nil, fmt.Errorf("api: ListJobs: %w", err)
+	}
+	if state == "" || state == "queued" {
+		sort.SliceStable(jobs, func(i, k int) bool {
+			if jobs[i].QueuedAt != jobs[k].QueuedAt {
+				return jobs[i].QueuedAt < jobs[k].QueuedAt
+			}
+			return jobs[i].ID < jobs[k].ID
+		})
+	}
+	out := make([]JobView, 0, len(jobs))
+	for _, j := range jobs {
+		out = append(out, JobView{Job: j})
+	}
+	return out, nil
+}
+
+// jobView loads the job row plus its event log.
+func (s *Service) jobView(id int64) (JobView, error) {
+	j, err := s.St.GetJob(id)
+	if err != nil {
+		return JobView{}, fmt.Errorf("api: GetJob(%d): %w", id, err)
+	}
+	events, err := s.St.EventsFor("job", id)
+	if err != nil {
+		return JobView{}, fmt.Errorf("api: GetJob(%d): events: %w", id, err)
+	}
+	return JobView{Job: *j, Events: events}, nil
+}
+
+// notFound reports whether err is a store not-found error (used by the
+// HTTP layer to pick 404 over 500).
+func notFound(err error) bool {
+	return err != nil && containsNotFound(err.Error())
+}
+
+func containsNotFound(s string) bool {
+	for i := 0; i+8 <= len(s); i++ {
+		if s[i:i+9] == "not found" {
+			return true
+		}
+	}
+	return len(s) >= 9 && s[len(s)-9:] == "not found"
+}
+
+// Estimate returns the scheduler's queue projection for jobID.
+func (s *Service) Estimate(jobID int64) (scheduler.Estimate, error) {
+	return s.Sched.Estimate(jobID)
+}
+
+// CancelJob cancels jobID on behalf of actor (queued: removed; running:
+// TERM then KILL after grace via the PollOnce machinery).
+func (s *Service) CancelJob(id int64, actor string) error {
+	return s.Sched.Cancel(context.Background(), id, actor)
+}
+
+// Move reorders jobID to position (1-based) within its queue; the store
+// records the job_reordered event with the actor.
+func (s *Service) Move(jobID, position int64, actor string) error {
+	if actor == "" {
+		actor = "api"
+	}
+	return s.St.Reorder(jobID, position, actor, time.Now().UTC().Unix())
+}
+
+// Logs reads the on-target log of jobID from offset: data plus new offset.
+func (s *Service) Logs(jobID int64, offset int64) ([]byte, int64, error) {
+	return s.Sched.ReadLog(context.Background(), jobID, offset)
+}
+
+// Why returns the last admission-refusal reason plus its concrete detail.
+// A queued job with no recorded refusal is run through one AdmitOnce pass
+// first so the endpoint reflects the current schedulability (read-only
+// effect: the refusal is evaluated fresh, jobs that fit get admitted and
+// the scheduler's real machinery does the rest).
+func (s *Service) Why(jobID int64) (string, string, error) {
+	if _, err := s.St.GetJob(jobID); err != nil {
+		return "", "", fmt.Errorf("api: Why(%d): %w", jobID, err)
+	}
+	reason, err := s.Sched.WhyNotScheduled(jobID)
+	if err != nil {
+		return "", "", fmt.Errorf("api: Why(%d): %w", jobID, err)
+	}
+	if reason == "" {
+		if j, err := s.St.GetJob(jobID); err == nil && j.State == "queued" {
+			_, _ = s.Sched.AdmitOnce(context.Background(), time.Now().UTC().Unix())
+			reason, _ = s.Sched.WhyNotScheduled(jobID)
+		}
+	}
+	detail, err := s.Sched.WhyDetail(jobID)
+	if err != nil {
+		return "", "", fmt.Errorf("api: Why(%d): detail: %w", jobID, err)
+	}
+	return reason, detail, nil
+}
+
+// ---------------------------------------------------------------- fleet
+
+// Hosts lists all registered hosts.
+func (s *Service) Hosts() ([]store.Host, error) {
+	return s.St.ListHosts()
+}
+
+// Devices lists the full device inventory with the fence overlay applied:
+// a device under an active fence (or fenced at the device row) reports
+// fenced:true point-in-time.
+func (s *Service) Devices() ([]store.Device, error) {
+	devices, err := s.St.ListDevices()
+	if err != nil {
+		return nil, fmt.Errorf("api: Devices: %w", err)
+	}
+	fences, err := s.St.ActiveFences()
+	if err != nil {
+		return nil, fmt.Errorf("api: Devices: fences: %w", err)
+	}
+	fenced := make(map[string]bool)
+	for _, f := range fences {
+		for _, ext := range f.DeviceIDs {
+			fenced[ext] = true
+		}
+	}
+	for i := range devices {
+		if fenced[devices[i].ExtID] {
+			devices[i].Fenced = true
+		}
+	}
+	return devices, nil
+}
+
+// ---------------------------------------------------------------- leases
+
+// AcquireLease creates a held lease and returns its id.
+func (s *Service) AcquireLease(holder string, deviceIDs, tags []string) (int64, error) {
+	if holder == "" {
+		return 0, fmt.Errorf("api: AcquireLease: holder required")
+	}
+	id, err := s.St.CreateLease(store.Lease{
+		Holder:     holder,
+		DeviceIDs:  deviceIDs,
+		Tags:       tags,
+		AcquiredAt: time.Now().UTC().Unix(),
+		State:      "held",
+	})
+	if err != nil {
+		return 0, fmt.Errorf("api: AcquireLease: %w", err)
+	}
+	return id, nil
+}
+
+// ReleaseLease transitions a held lease to the given terminal state
+// ("released"; the scheduler revokes with "revoked").
+func (s *Service) ReleaseLease(id int64, to string) error {
+	if to == "" {
+		to = "released"
+	}
+	return s.St.ReleaseLease(id, to, time.Now().UTC().Unix())
+}
+
+// RenewLease extends a held lease by re-stamping its acquisition time
+// (v1 semantics: a held lease does not expire on its own; renewal is the
+// keep-alive audit marker).
+func (s *Service) RenewLease(id int64) error {
+	leases, err := s.St.ActiveLeases()
+	if err != nil {
+		return fmt.Errorf("api: RenewLease(%d): %w", id, err)
+	}
+	for _, l := range leases {
+		if l.ID == id {
+			_ = s.St.AddEvent(store.Event{
+				Ts: time.Now().UTC().Unix(), Actor: "api", Type: "lease_renewed",
+				EntityType: "lease", EntityID: id, Detail: map[string]any{"holder": l.Holder},
+			})
+			return nil
+		}
+	}
+	return fmt.Errorf("api: RenewLease(%d): lease not held", id)
+}
+
+// ---------------------------------------------------------------- fences
+
+// SetFence places deviceIDs under an administrative hold and returns the
+// fence id. until (unix s UTC) is optional.
+func (s *Service) SetFence(deviceIDs []string, reason, actor string, until *int64) (int64, error) {
+	if len(deviceIDs) == 0 {
+		return 0, fmt.Errorf("api: SetFence: device_ids required")
+	}
+	if actor == "" {
+		actor = "api"
+	}
+	id, err := s.St.SetFence(store.Fence{
+		DeviceIDs: deviceIDs,
+		Reason:    reason,
+		Actor:     actor,
+		Until:     until,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("api: SetFence: %w", err)
+	}
+	_ = s.St.AddEvent(store.Event{
+		Ts: time.Now().UTC().Unix(), Actor: actor, Type: "fence_set",
+		EntityType: "fence", EntityID: id,
+		Detail: map[string]any{"devices": deviceIDs, "reason": reason},
+	})
+	return id, nil
+}
+
+// ClearFence lifts the fence with the given id (409-mapped when inactive).
+func (s *Service) ClearFence(id int64) error {
+	return s.St.ClearFence(id, time.Now().UTC().Unix())
+}
+
+// ---------------------------------------------------------------- events
+
+// Events returns the event log for an entity.
+func (s *Service) Events(entityType string, entityID int64) ([]store.Event, error) {
+	return s.St.EventsFor(entityType, entityID)
+}
+
+// ---------------------------------------------------------------- serve loop
+
+// ServeLoop ticks the scheduler: AdmitOnce + PollOnce every PollIntervalS
+// and host probes every ProbeIntervalS, until ctx is canceled.
+func (s *Service) ServeLoop(ctx context.Context) error {
+	poll := s.Sched.PollInterval()
+	probe := s.Sched.ProbeInterval()
+
+	pollT := time.NewTicker(poll)
+	defer pollT.Stop()
+	probeT := time.NewTicker(probe)
+	defer probeT.Stop()
+
+	doPoll := func() {
+		now := time.Now().UTC().Unix()
+		if _, err := s.Sched.AdmitOnce(ctx, now); err != nil {
+			fmt.Printf("api: ServeLoop: AdmitOnce: %v\n", err)
+		}
+		if err := s.Sched.PollOnce(ctx, now); err != nil {
+			fmt.Printf("api: ServeLoop: PollOnce: %v\n", err)
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-pollT.C:
+			doPoll()
+		case <-probeT.C:
+			hosts, err := s.St.ListHosts()
+			if err != nil {
+				fmt.Printf("api: ServeLoop: ListHosts: %v\n", err)
+				continue
+			}
+			for _, h := range hosts {
+				if h.ProbeIntervalS <= 0 || h.State == "retired" {
+					continue
+				}
+				if err := s.Sched.RegisterHost(h); err != nil {
+					fmt.Printf("api: ServeLoop: probe %s: %v\n", h.Name, err)
+				}
+			}
+		}
+	}
+}

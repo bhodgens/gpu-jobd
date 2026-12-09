@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gpu-jobd/internal/store"
@@ -58,6 +59,11 @@ type Scheduler struct {
 	// (02-gates-eta owns that surface).
 	why       map[int64]string
 	whyDetail map[int64]string
+
+	// canceling records jobs the user canceled while running (via Cancel,
+	// internal/scheduler/cancel.go); PollOnce settles them to canceled.
+	cancelMu  sync.Mutex
+	canceling map[int64]bool
 }
 
 // New returns a Scheduler over st and tp, applying option defaults.
@@ -71,7 +77,7 @@ func New(st store.Store, tp transport.Transport, opts Options) *Scheduler {
 	if opts.GraceTermS <= 0 {
 		opts.GraceTermS = 10
 	}
-	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string)}
+	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string), canceling: make(map[int64]bool)}
 }
 
 // WhyNotScheduled lives in gates.go (02-gates-eta) alongside WhyDetail;
@@ -585,6 +591,11 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 			if code != 0 {
 				to = "failed"
 			}
+			// A user cancel settled the process; state it canceled, not
+			// done/failed.
+			if s.isCanceling(j.ID) {
+				to = "canceled"
+			}
 			endedAt := now
 			err := s.st.TransitionJob(j.ID, "running", to, now,
 				func(m *store.Job) {
@@ -594,21 +605,35 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 			if err != nil {
 				return fmt.Errorf("scheduler: %s transition job %d: %w", to, j.ID, err)
 			}
+			evtType := "job_ended"
+			if to == "canceled" {
+				evtType = "job_canceled"
+			}
 			_ = s.st.AddEvent(store.Event{
-				Ts: now, Actor: "scheduler", Type: "job_ended",
+				Ts: now, Actor: "scheduler", Type: evtType,
 				EntityType: "job", EntityID: j.ID,
 				Detail: map[string]any{"state": to, "exit_code": code},
 			})
 			s.recordSample(j, now)
 		case "gone":
-			err := s.st.TransitionJob(j.ID, "running", "failed", now)
+			to := "failed"
+			if s.isCanceling(j.ID) {
+				to = "canceled"
+			}
+			err := s.st.TransitionJob(j.ID, "running", to, now)
 			if err != nil {
-				return fmt.Errorf("scheduler: orphan transition job %d: %w", j.ID, err)
+				return fmt.Errorf("scheduler: %s transition job %d: %w", to, j.ID, err)
+			}
+			reason := "orphaned"
+			evtType := "job_failed"
+			if to == "canceled" {
+				reason = "canceled"
+				evtType = "job_canceled"
 			}
 			_ = s.st.AddEvent(store.Event{
-				Ts: now, Actor: "scheduler", Type: "job_failed",
+				Ts: now, Actor: "scheduler", Type: evtType,
 				EntityType: "job", EntityID: j.ID,
-				Detail: map[string]any{"reason": "orphaned"},
+				Detail: map[string]any{"reason": reason},
 			})
 		case "running":
 			// untouched
