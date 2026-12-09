@@ -1,0 +1,118 @@
+# Data model
+
+All state lives in SQLite (WAL mode) in one broker process. Timestamps are
+Unix seconds UTC; the CLI and API render local time for humans.
+
+## Entities
+
+### host
+
+A machine reachable over SSH. The broker pulls inventory from it; there is
+no resident worker.
+
+| field | notes |
+|---|---|
+| id | stable name, e.g. `gpu-box-1`, `gpu-box-2` |
+| ssh_target | user@host (or host alias), port |
+| tags | arch, os, location, any label used for placement |
+| probe_interval_s | per-host override of the global default |
+| state | up, unreachable, draining, retired |
+| last_probe_at | inventory freshness |
+
+### device
+
+One GPU (or iGPU) or a CPU/mem pool on a host. Devices are the schedulable
+units; jobs never address raw hosts.
+
+| field | notes |
+|---|---|
+| id | `host:gpu0`, `host:cpu` |
+| kind | gpu, cpu_pool |
+| model | e.g. `V100`, `RTX 3060`, `R9700 (gfx1201)` |
+| runtime | cuda, rocm, metal, none |
+| vram_total_mb / vram_free_mb | gpu only, from probe |
+| cpu_cores, mem_total_mb | cpu pool |
+| tags | free-form placement labels |
+| foreign_pid_summary | observed processes not launched by gpu-jobd |
+
+### job
+
+| field | notes |
+|---|---|
+| id | broker-assigned, monotonic |
+| idempotency_key | client-supplied; duplicate submits return the original job |
+| queue | resource selector (see selection below) |
+| requirements | gpus, vram_each_mb, mem_mb, cpus, tags, host pin |
+| command | argv or shell string to run via transport |
+| submitter | agent session id or user name |
+| priority | class; sets initial queue position only |
+| est_duration_s | user estimate; replaced by signature median once history exists |
+| not_before | earliest start time (UTC); job holds position but cannot start earlier |
+| depends_on | job id; this job starts only after that one reaches a terminal state |
+| may_preempt_tags | e.g. `interruptible`; when at queue front and due, holder is asked to release |
+| deadline_s | optional soft limit; expiry marks the job timed-out |
+| state | queued, admitted, running, done, failed, canceled, preempted, timed_out |
+| host_id, device_ids | filled at admission |
+| remote_pid | from detached SSH launch |
+| log_path | on-target path, read back over SSH |
+| exit_code, started_at, ended_at | actuals; feed the signature history |
+| signature | normalized command fingerprint for ETA medians |
+
+### lease
+
+A resource hold. Used internally for running jobs and available as a
+standalone primitive (an inference-server slot is a lease with tag
+`interruptible`).
+
+| field | notes |
+|---|---|
+| id | |
+| holder | job id or agent session id |
+| device_ids | held resources |
+| tags | `interruptible` marks preemptible-by-request holds |
+| acquired_at, released_at | |
+| state | held, released, revoked, expired |
+
+### event
+
+Append-only audit log. Replaces the manual GPU-ownership log file.
+
+| type | meaning |
+|---|---|
+| job_submitted, job_admitted, job_started, job_ended | lifecycle |
+| job_reordered | manual move: actor, from, to |
+| preempt_requested, lease_revoked | interruptible-hold handoff |
+| probe_result | device inventory change, foreign process seen/cleared |
+| store_decision | why a job did or did not schedule (feeds `why` queries) |
+
+## Queue semantics
+
+- One ordered queue per resource pool (per device, and per multi-device
+  selector). FIFO by position; position can be moved manually.
+- Backfill: a job behind a blocked head-of-line job may start early only if
+  it (a) fits now and (b) has an estimate shorter than the blocker's
+  remaining time, so it will finish before the blocker can start.
+- Priorities set initial position; they never reorder a live queue.
+- `not_before` gates start time but holds the position; a job that cannot
+  start yet does not block backfill jobs that fit and finish in time.
+
+## Selection model
+
+A job declares requirements, not hosts: `gpus: 2, vram_each: 16GB,
+tags: [v100-or-better]`. The broker matches against probed device
+inventory. `host_pin` restricts to one host when the caller insists.
+
+## ETA
+
+`estimate(job)` returns: queue position, blockers with their remaining-time
+estimates, projected start time. Estimates come from `est_duration_s` or,
+once history exists, the median of completed durations sharing the job's
+`signature`.
+
+## Constraints (v1 keep, v2+ extend)
+
+- Exclusivity group: a device may declare `max_concurrent: 1` (the
+  one-HIP-process rule from gpu-box-2).
+- Fences: a device or host may be fenced (unavailable for new admission)
+  without being retired - the "GPU0 off-limits until OUT" pattern.
+- v2+ candidates: affinity/anti-affinity, gang multi-host holds.
