@@ -268,8 +268,8 @@ Output: APPROVED or a list of specific gaps.
 | 02-transport/02-probes.md | REVIEWED | 1 | F6 all GREEN; meminfo kB x1024 deviation recorded (parser contract kept) |
 | 03-scheduler/00T-scheduler-tests.md | TESTS_VALIDATED | 1 | validated vs F7-F10; committed RED |
 | 03-scheduler/01-core.md | REVIEWED | 1 | F7+F8 GREEN, F9/F10 stubs fail-at-runtime as designed; fence=no-backfill-blocker decision documented |
-| 03-scheduler/02-gates-eta.md | PENDING | 0 | |
-| 04-api/00T-api-tests.md | PENDING | 0 | |
+| 03-scheduler/02-gates-eta.md | IN_PROGRESS | 0 | dispatched sa-0-a1767efd (wave E) |
+| 04-api/00T-api-tests.md | TESTS_IN_PROGRESS | 0 | dispatched sa-1-a1ea7278 (wave E) |
 | 04-api/01-http-server.md | PENDING | 0 | |
 | 04-api/02-cli.md | PENDING | 0 | |
 | 05-mcp-server.md | PENDING | 0 | |
