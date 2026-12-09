@@ -272,8 +272,17 @@ Output: APPROVED or a list of specific gaps.
 | 04-api/00T-api-tests.md | TESTS_VALIDATED | 1 | validated RED; snake_case + ext_id format asserted; svc.Sched exported required |
 | 04-api/01-http-server.md | REVIEWED | 1 | F11 9/9 GREEN (-count=1); gate +2 lines ratified (compile reservation); requirements JSON-tag mirror + Cancel contract fix recorded |
 | 04-api/02-cli.md | REVIEWED | 1 | F12 5/5 GREEN; parseArgs re-parse around positionals (flag-after-arg) accepted; fence-until API gap fixed in-session |
-| 05-mcp-server.md | IN_PROGRESS | 0 | dispatched sa-0-a4586324 (wave H) |
-| 06-e2e-fake-transport.md | IN_PROGRESS | 0 | dispatched sa-1-987f0498 (wave H) |
+| 05-mcp-server.md | REVIEWED | 1 | 18 tests GREEN; broker 4xx -> isError:true MCP convention accepted; args passthrough validated |
+| 06-e2e-fake-transport.md | REVIEWED | 1 | e2e 13 subtests + HTTP variant + ServeFake GREEN; binary --help verified; signature-from-submitter + front-only-preemption deviations recorded |
+
+## Integration Review (master, 2026-12-09)
+
+- go build ./... GREEN; go vet ./... clean; gofmt -l empty; line-number corruption grep clean.
+- go test ./... -count=1: all 7 packages ok (api, cli, e2e, mcp, scheduler, store, transport).
+- Binary smoke: `go run ./cmd/jobd --help` lists 13 verbs; `serve --help` shows --addr/--db/--transport. (Direct HTTP smoke against live serve skipped at approval gate; HTTP paths covered by TestE2EHTTP.)
+- Flagged item resolved-in-review: swallowed admitJob error in admitWithFleet accepted for v1 (fit validated point-in-time; failures emit store_decision events).
+- Known v1 gaps (documented, non-blocking): submit API carries no signature field (HTTP jobs skip duration sampling; store-level jobs can set it); preemption applies to strict queue front only (Reorder to position 1 is the documented path); fence --until honored server-side after in-session fix.
+- Tree status: COMPLETE.
 
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED
 
