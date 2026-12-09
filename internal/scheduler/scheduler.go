@@ -53,10 +53,11 @@ type Scheduler struct {
 	opt Options
 
 	// why records the last admission-refusal reason per job from the
-	// stable fit-related set ("no_fit", "fenced", "blocked_by_lease").
-	// Gate reasons (not_before, depends_on) are intentionally not
-	// recorded here; 02-gates-eta owns that surface.
-	why map[int64]string
+	// stable set ("no_fit", "fenced", "not_before", "depends_on",
+	// "blocked_by_lease"); whyDetail the concrete store-derived detail
+	// (02-gates-eta owns that surface).
+	why       map[int64]string
+	whyDetail map[int64]string
 }
 
 // New returns a Scheduler over st and tp, applying option defaults.
@@ -70,21 +71,11 @@ func New(st store.Store, tp transport.Transport, opts Options) *Scheduler {
 	if opts.GraceTermS <= 0 {
 		opts.GraceTermS = 10
 	}
-	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string)}
+	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string)}
 }
 
-// Estimate is a compiling stub; 02-gates-eta.md implements the real
-// position/blocker/projected-start computation.
-func (s *Scheduler) Estimate(jobID int64) (Estimate, error) {
-	return Estimate{}, nil
-}
-
-// WhyNotScheduled returns the last recorded refusal reason for jobID, or ""
-// when the job has no recorded fit refusal. The full gate-reason surface is
-// implemented by 02-gates-eta.md.
-func (s *Scheduler) WhyNotScheduled(jobID int64) (string, error) {
-	return s.why[jobID], nil
-}
+// WhyNotScheduled lives in gates.go (02-gates-eta) alongside WhyDetail;
+// it returns the last recorded stable refusal reason for jobID.
 
 // logDirRoot is overridable for tests; production uses ~/.gpu-jobd/logs.
 var logDirRoot = func() string {
@@ -365,14 +356,38 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 
 			// Gate checks (hold position; never become blockers).
 			if j.NotBefore != nil && now < *j.NotBefore {
-				s.recordDecision(now, j.ID, "not_before")
+				s.refuse(now, j.ID, "not_before", gateDetailNotBefore(j, now))
 				continue
 			}
 			if ok, err := s.dependenciesMet(j); err != nil {
 				return nil, err
 			} else if !ok {
-				s.recordDecision(now, j.ID, "depends_on")
+				dep, derr := s.st.GetJob(*j.DependsOn)
+				depState := "unknown"
+				if derr == nil && dep != nil {
+					depState = dep.State
+				}
+				s.refuse(now, j.ID, "depends_on", gateDetailDependsOn(j, depState))
 				continue
+			}
+
+			// Queue-front jobs declaring may_preempt_tags resolve
+			// lease conflicts first ("3am model swap"): holds their
+			// tags can touch are revoked (audited), untouchable
+			// holds refuse the job as blocked_by_lease.
+			if i == 0 && len(j.MayPreemptTags) > 0 {
+				blocked, perr := s.preemptFrontLeases(f, j, now)
+				if perr != nil {
+					return nil, perr
+				}
+				if blocked {
+					s.refuse(now, j.ID, "blocked_by_lease", s.leaseRefusalDetail(j))
+					if blockerRemaining == nil {
+						rem := s.estSeconds(j)
+						blockerRemaining = &rem
+					}
+					continue
+				}
 			}
 
 			out := f.fit(j)
@@ -384,8 +399,11 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 				case out.sawLeased:
 					reason = "blocked_by_lease"
 				}
-				s.why[j.ID] = reason
-				s.recordDecision(now, j.ID, reason)
+				detail := s.fitRefusalDetail(f, j, out, reason)
+				if reason == "blocked_by_lease" && len(j.MayPreemptTags) > 0 {
+					detail = s.leaseRefusalDetail(j)
+				}
+				s.refuse(now, j.ID, reason, detail)
 				// A fence is an administrative hold with no projected
 				// start; it holds the line but does not suppress
 				// backfill. Capacity/lease blockers do.
@@ -401,22 +419,26 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 			if blockerRemaining != nil {
 				est := s.estSeconds(j)
 				if !s.opt.Backfill || est >= *blockerRemaining {
-					s.why[j.ID] = "no_fit"
-					s.recordDecision(now, j.ID, "no_fit")
+					s.refuse(now, j.ID, "no_fit", backfillDetail(est, *blockerRemaining))
 					continue
 				}
 			}
 
-			if err := s.admitJob(j, out, now); err != nil {
-				return nil, err
-			}
-			for _, ext := range out.devices {
-				f.jobUse[ext]++
-			}
-			admitted = append(admitted, j.ID)
+			s.admitWithFleet(j, out, now, f, &admitted)
 		}
 	}
 	return admitted, nil
+}
+
+// admitWithFleet admits j and updates the fleet occupancy in place.
+func (s *Scheduler) admitWithFleet(j *store.Job, out fitOutcome, now int64, f *fleet, admitted *[]int64) {
+	if err := s.admitJob(j, out, now); err != nil {
+		return
+	}
+	for _, ext := range out.devices {
+		f.jobUse[ext]++
+	}
+	*admitted = append(*admitted, j.ID)
 }
 
 // queuedQueues returns the distinct queue names holding queued jobs.
