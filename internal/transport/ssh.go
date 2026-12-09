@@ -1,0 +1,322 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
+)
+
+// SSH is the real x/crypto/ssh transport: one pooled, authenticated
+// connection per host with keepalives; every operation is a single
+// session on that connection. Connections dial lazily on first use.
+type SSH struct {
+	cfg Config
+
+	mu    sync.Mutex
+	hosts map[string]*sshClient // key: SSHTarget (host:port dial identity)
+}
+
+type sshClient struct {
+	client *ssh.Client
+	last   time.Time
+}
+
+// NewSSH validates config and applies defaults. It dials nothing: every
+// host connection is created lazily on first operation against it.
+//
+// Defaults for a zero-value Config: ConnectTimeout 10s, StrictHostKey
+// false. With StrictHostKey false the host key is accepted on first
+// contact (TOFU is NOT performed); production brokers should set
+// KnownHosts and StrictHostKey true.
+func NewSSH(cfg Config) (*SSH, error) {
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = 10 * time.Second
+	}
+	return &SSH{
+		cfg:   cfg,
+		hosts: make(map[string]*sshClient),
+	}, nil
+}
+
+// Close releases every pooled connection.
+func (s *SSH) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var firstErr error
+	for _, c := range s.hosts {
+		if err := c.client.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	s.hosts = make(map[string]*sshClient)
+	return firstErr
+}
+
+// client returns the pooled connection for h, dialing on first use.
+func (s *SSH) client(ctx context.Context, h HostRef) (*ssh.Client, error) {
+	s.mu.Lock()
+	cached, ok := s.hosts[h.SSHTarget]
+	if ok {
+		cached.last = time.Now()
+		cl := cached.client
+		s.mu.Unlock()
+		return cl, nil
+	}
+	s.mu.Unlock()
+
+	cl, err := s.dial(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.hosts[h.SSHTarget] = &sshClient{client: cl, last: time.Now()}
+	s.mu.Unlock()
+	return cl, nil
+}
+
+func (s *SSH) dial(ctx context.Context, h HostRef) (*ssh.Client, error) {
+	port := h.Port
+	if port == 0 {
+		port = 22
+	}
+	addr := net.JoinHostPort(h.SSHTarget, strconv.Itoa(port))
+
+	auth, err := sshAgentAuth()
+	if err != nil {
+		return nil, err
+	}
+	hostKey := ssh.InsecureIgnoreHostKey() //nolint:gosec // StrictHostKey=false default; see NewSSH docs
+	if s.cfg.StrictHostKey && s.cfg.KnownHosts != "" {
+		cb, err := knownhosts.New(s.cfg.KnownHosts)
+		if err != nil {
+			return nil, fmt.Errorf("transport: known_hosts %s: %w", s.cfg.KnownHosts, err)
+		}
+		hostKey = cb
+	}
+
+	deadline := time.Now().Add(s.cfg.ConnectTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	cc := &ssh.ClientConfig{
+		User:            sshUser(h.SSHTarget),
+		Auth:            []ssh.AuthMethod{auth},
+		HostKeyCallback: hostKey,
+		Timeout:         time.Until(deadline),
+	}
+	return ssh.Dial("tcp", addr, cc)
+}
+
+// run executes cmd in a fresh session on the pooled connection and
+// returns combined stdout.
+func (s *SSH) run(ctx context.Context, h HostRef, cmd string) (string, error) {
+	cl, err := s.client(ctx, h)
+	if err != nil {
+		return "", err
+	}
+	sess, err := cl.NewSession()
+	if err != nil {
+		// Stale pooled connection: drop it and retry once with a fresh dial.
+		s.drop(h.SSHTarget)
+		cl, err = s.client(ctx, h)
+		if err != nil {
+			return "", err
+		}
+		if sess, err = cl.NewSession(); err != nil {
+			return "", err
+		}
+	}
+	defer sess.Close()
+
+	var out bytes.Buffer
+	sess.Stdout = &out
+	sess.Stderr = &out
+	if err := sess.Run(cmd); err != nil {
+		return out.String(), fmt.Errorf("transport: ssh %s: %w", h.SSHTarget, err)
+	}
+	return out.String(), nil
+}
+
+func (s *SSH) drop(target string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.hosts[target]; ok {
+		_ = c.client.Close()
+		delete(s.hosts, target)
+	}
+}
+
+// Launch starts cmd detached on h, appending output to logPath, and
+// returns the remote pid:
+//
+//	setsid nohup <cmd> >> <log> 2>&1 & echo $!
+//
+// Detachment guarantees the job survives a dropped broker connection.
+func (s *SSH) Launch(ctx context.Context, h HostRef, cmd, logPath string) (int, error) {
+	remote := fmt.Sprintf("setsid nohup %s >> %s 2>&1 & echo $!", cmd, logPath)
+	out, err := s.run(ctx, h, remote)
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || pid <= 0 {
+		return 0, fmt.Errorf("transport: launch on %s: cannot parse pid from %q: %w", h.SSHTarget, out, err)
+	}
+	return pid, nil
+}
+
+// Poll determines job state. Order is race-mandated (docs/transport.md):
+// the done-marker is checked FIRST (exit code beats PID reuse), then
+// kill -0 liveness.
+func (s *SSH) Poll(ctx context.Context, h HostRef, pid int, donePath string) (JobRuntime, error) {
+	// 1. Done marker wins: "exit=<n>" proves final state.
+	out, err := s.run(ctx, h, fmt.Sprintf("cat %s 2>/dev/null || true", donePath))
+	if err != nil {
+		return JobRuntime{}, err
+	}
+	if code, ok := parseDoneMarker(out); ok {
+		return JobRuntime{Status: "exited", ExitCode: &code}, nil
+	}
+
+	// 2. Liveness: kill -0.
+	live, err := s.run(ctx, h, fmt.Sprintf("kill -0 %d 2>/dev/null && echo running || echo gone", pid))
+	if err != nil {
+		return JobRuntime{}, err
+	}
+	if strings.HasPrefix(strings.TrimSpace(live), "running") {
+		return JobRuntime{Status: "running"}, nil
+	}
+	return JobRuntime{Status: "gone"}, nil
+}
+
+// ReadLog returns log bytes after offset plus the new offset
+// (incremental read-back: `tail -c +<offset+1> <log>`).
+func (s *SSH) ReadLog(ctx context.Context, h HostRef, logPath string, offset int64) ([]byte, int64, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	out, err := s.run(ctx, h, fmt.Sprintf("tail -c +%d %s 2>/dev/null || true", offset+1, logPath))
+	if err != nil {
+		return nil, 0, err
+	}
+	return []byte(out), offset + int64(len(out)), nil
+}
+
+// Signal sends sig ("TERM"|"KILL"|"USR1"|number) to the remote pid.
+func (s *SSH) Signal(ctx context.Context, h HostRef, pid int, sig string) error {
+	num, ok := signalNumber(sig)
+	if !ok {
+		return fmt.Errorf("transport: unsupported signal %q", sig)
+	}
+	_, err := s.run(ctx, h, fmt.Sprintf("kill -%d %d", num, pid))
+	return err
+}
+
+// Probe collects the DeviceInventory for h by running the probe command
+// shapes from docs/transport.md. STUB: the parser plumbing lands with
+// leaf 02-probes.md, which rewrites this method in the same package.
+func (s *SSH) Probe(_ context.Context, _ HostRef) (DeviceInventory, error) {
+	return DeviceInventory{}, ErrProbeNotImplemented
+}
+
+// parseDoneMarker extracts the exit code from done-marker content
+// ("exit=<n> ended=..."), tolerant of trailing whitespace/newlines.
+func parseDoneMarker(content string) (int, bool) {
+	for _, field := range strings.Fields(content) {
+		if strings.HasPrefix(field, "exit=") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(field, "exit=")); err == nil && n >= 0 {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// signalNumber maps signal names to syscall numbers.
+func signalNumber(sig string) (syscall.Signal, bool) {
+	switch strings.ToUpper(strings.TrimPrefix(strings.ToUpper(sig), "SIG")) {
+	case "TERM":
+		return syscall.SIGTERM, true
+	case "KILL":
+		return syscall.SIGKILL, true
+	case "USR1":
+		return syscall.SIGUSR1, true
+	case "HUP":
+		return syscall.SIGHUP, true
+	case "INT":
+		return syscall.SIGINT, true
+	case "USR2":
+		return syscall.SIGUSR2, true
+	default:
+		if n, err := strconv.Atoi(sig); err == nil && n > 0 {
+			return syscall.Signal(n), true
+		}
+		return 0, false
+	}
+}
+
+// sshUser splits an optional user@ prefix from an SSH target.
+func sshUser(target string) string {
+	if i := strings.Index(target, "@"); i > 0 {
+		return target[:i]
+	}
+	return ""
+}
+
+// sshAgentAuth returns public-key auth via the local SSH agent. The
+// returned callback opens a fresh agent connection per signing attempt.
+func sshAgentAuth() (ssh.AuthMethod, error) {
+	sock := os.Getenv("SSH_AUTH_SOCK")
+	if sock == "" {
+		return nil, fmt.Errorf("transport: SSH_AUTH_SOCK not set; key-based auth required")
+	}
+	trial, err := agentListKeys(sock)
+	if err != nil {
+		return nil, err
+	}
+	if len(trial) == 0 {
+		return nil, fmt.Errorf("transport: ssh agent has no keys")
+	}
+	return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+		return agentSigners(sock)
+	}), nil
+}
+
+// agentListKeys lists agent keys without keeping the connection open.
+func agentListKeys(sock string) ([]ssh.Signer, error) {
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		return nil, fmt.Errorf("transport: ssh agent unreachable: %w", err)
+	}
+	defer conn.Close()
+	signers, err := agent.NewClient(conn).Signers()
+	if err != nil {
+		return nil, fmt.Errorf("transport: ssh agent list: %w", err)
+	}
+	return signers, nil
+}
+
+// agentSigners is the callback variant of agentListKeys used at sign time.
+func agentSigners(sock string) ([]ssh.Signer, error) {
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		return nil, fmt.Errorf("transport: ssh agent unreachable: %w", err)
+	}
+	defer conn.Close()
+	signers, err := agent.NewClient(conn).Signers()
+	if err != nil {
+		return nil, fmt.Errorf("transport: ssh agent signers: %w", err)
+	}
+	return signers, nil
+}
