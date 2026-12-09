@@ -430,12 +430,13 @@ func (s *Service) handleFenceSet(w http.ResponseWriter, r *http.Request) {
 		DeviceIDs []string `json:"device_ids"`
 		Reason    string   `json:"reason"`
 		Actor     string   `json:"actor"`
+		Until     *int64   `json:"until"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		errJSON(w, http.StatusBadRequest, "decode body: "+err.Error())
 		return
 	}
-	id, err := s.SetFence(body.DeviceIDs, body.Reason, body.Actor, nil)
+	id, err := s.SetFence(body.DeviceIDs, body.Reason, body.Actor, body.Until)
 	if err != nil {
 		errJSON(w, http.StatusBadRequest, err.Error())
 		return
