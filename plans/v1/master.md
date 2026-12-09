@@ -270,7 +270,7 @@ Output: APPROVED or a list of specific gaps.
 | 03-scheduler/01-core.md | REVIEWED | 1 | F7+F8 GREEN, F9/F10 stubs fail-at-runtime as designed; fence=no-backfill-blocker decision documented |
 | 03-scheduler/02-gates-eta.md | REVIEWED | 1 | F7-F10 all GREEN (-count=1); preemption-candidate design decision + swallowed admitJob error flagged for integration review |
 | 04-api/00T-api-tests.md | TESTS_VALIDATED | 1 | validated RED; snake_case + ext_id format asserted; svc.Sched exported required |
-| 04-api/01-http-server.md | PENDING | 0 | |
+| 04-api/01-http-server.md | IN_PROGRESS | 0 | dispatched sa-0-c7ab9e93 (wave F) |
 | 04-api/02-cli.md | PENDING | 0 | |
 | 05-mcp-server.md | PENDING | 0 | |
 | 06-e2e-fake-transport.md | PENDING | 0 | |
