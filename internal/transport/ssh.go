@@ -224,10 +224,93 @@ func (s *SSH) Signal(ctx context.Context, h HostRef, pid int, sig string) error 
 }
 
 // Probe collects the DeviceInventory for h by running the probe command
-// shapes from docs/transport.md. STUB: the parser plumbing lands with
-// leaf 02-probes.md, which rewrites this method in the same package.
-func (s *SSH) Probe(_ context.Context, _ HostRef) (DeviceInventory, error) {
-	return DeviceInventory{}, ErrProbeNotImplemented
+// shapes from docs/transport.md over the pooled connection: per-runtime
+// GPU queries (nvidia-smi for cuda, rocm-smi for rocm), then CPU and
+// memory counts. Any probe failure is an error; the caller decides to
+// mark the host unreachable.
+func (s *SSH) Probe(ctx context.Context, h HostRef) (DeviceInventory, error) {
+	// Combined GPU + CPU + mem query in one round trip, with explicit
+	// section markers so the aggregation can split the output reliably.
+	// GPU tooling is optional per host: `2>/dev/null || true` keeps the
+	// command exit status clean when a tool is absent.
+	cmd := `echo ===CUDA===; nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null || true; ` +
+		`echo ===ROCM===; rocm-smi --showmeminfo vram --json 2>/dev/null || true; ` +
+		`echo ===SYSCTL===; ` +
+		`echo "hw.ncpu: $(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"; ` +
+		`echo "hw.memsize: $( (awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null) | awk '{print $1*1024}'); true`
+	out, err := s.run(ctx, h, cmd)
+	if err != nil {
+		return DeviceInventory{}, fmt.Errorf("transport: probe %s: %w", h.SSHTarget, err)
+	}
+
+	inv, err := assembleInventory(out)
+	if err != nil {
+		return DeviceInventory{}, fmt.Errorf("transport: probe %s: %w", h.SSHTarget, err)
+	}
+	return inv, nil
+}
+
+// probe section markers echoed by SSH.Probe.
+const (
+	secCUDA   = "===CUDA==="
+	secROCM   = "===ROCM==="
+	secSysctl = "===SYSCTL==="
+)
+
+// assembleInventory splits marker-delimited probe output into its
+// nvidia-smi CSV, rocm-smi JSON, and sysctl sections and parses each.
+// Absent or malformed sections are tolerated; a host with no parseable
+// CPU info or no devices is an error.
+func assembleInventory(out string) (DeviceInventory, error) {
+	var inv DeviceInventory
+
+	sections := splitProbeSections(out)
+
+	if len(sections[secCUDA]) > 0 {
+		cuda, err := ParseNvidiaSmi([]byte(sections[secCUDA]))
+		if err != nil {
+			return DeviceInventory{}, err
+		}
+		inv.Devices = append(inv.Devices, cuda...)
+	}
+	if len(sections[secROCM]) > 0 {
+		rocm, err := ParseRocmSmiJSON([]byte(sections[secROCM]))
+		if err != nil {
+			return DeviceInventory{}, err
+		}
+		inv.Devices = append(inv.Devices, rocm...)
+	}
+
+	cores, memMB, err := ParseSysctl([]byte(sections[secSysctl]))
+	if err != nil {
+		return DeviceInventory{}, err
+	}
+	inv.CPUCores = cores
+	inv.MemTotalMB = memMB
+
+	if len(inv.Devices) == 0 {
+		return DeviceInventory{}, fmt.Errorf("transport: probe found no devices")
+	}
+	return inv, nil
+}
+
+// splitProbeSections carves marker-delimited raw output into a map of
+// section body by marker. Unknown / absent markers yield empty bodies.
+func splitProbeSections(out string) map[string]string {
+	sections := map[string]string{secCUDA: "", secROCM: "", secSysctl: ""}
+	current := ""
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch line {
+		case secCUDA, secROCM, secSysctl:
+			current = line
+			continue
+		}
+		if current != "" {
+			sections[current] += line + "\n"
+		}
+	}
+	return sections
 }
 
 // parseDoneMarker extracts the exit code from done-marker content
