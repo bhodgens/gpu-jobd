@@ -6,6 +6,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"time"
 )
 
 // ---------------------------------------------------------------- lease
@@ -122,9 +123,14 @@ func (s *sqliteStore) SetFence(f Fence) (int64, error) {
 	if state == "" {
 		state = "active"
 	}
+	createdAt := f.CreatedAt
+	if createdAt == nil {
+		now := time.Now().Unix()
+		createdAt = &now
+	}
 	res, err := s.db.Exec(`INSERT INTO fence (device_ids, reason, actor, created_at, until, cleared_at, state)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		deviceIDs, f.Reason, f.Actor, f.CreatedAt, f.Until, f.ClearedAt, state)
+		deviceIDs, f.Reason, f.Actor, createdAt, f.Until, f.ClearedAt, state)
 	if err != nil {
 		return 0, fmt.Errorf("store: SetFence: %w", err)
 	}
