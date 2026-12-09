@@ -272,8 +272,8 @@ Output: APPROVED or a list of specific gaps.
 | 04-api/00T-api-tests.md | TESTS_VALIDATED | 1 | validated RED; snake_case + ext_id format asserted; svc.Sched exported required |
 | 04-api/01-http-server.md | REVIEWED | 1 | F11 9/9 GREEN (-count=1); gate +2 lines ratified (compile reservation); requirements JSON-tag mirror + Cancel contract fix recorded |
 | 04-api/02-cli.md | REVIEWED | 1 | F12 5/5 GREEN; parseArgs re-parse around positionals (flag-after-arg) accepted; fence-until API gap fixed in-session |
-| 05-mcp-server.md | PENDING | 0 | |
-| 06-e2e-fake-transport.md | PENDING | 0 | |
+| 05-mcp-server.md | IN_PROGRESS | 0 | dispatched sa-0-a4586324 (wave H) |
+| 06-e2e-fake-transport.md | IN_PROGRESS | 0 | dispatched sa-1-987f0498 (wave H) |
 
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED
 
