@@ -73,7 +73,7 @@ MCP: `hosts`, `devices`
 Why a job has not started.
 
     GET /v1/jobs/{id}/why
-    {"reason": "no_fit", "detail": "needs 16000MB free on one gpu; only candidate gpu-box-2:gpu0 has 3400MB (foreign pid 31337 holds 33GB)"}
+    {"reason": "no_fit", "detail": "needs 16000MB free on one gpu; only candidate gpu-box-1:gpu0 has 3400MB (foreign pid 31337 holds 33GB)"}
 
 CLI: `jobd why <id>`
 MCP: `job_why_not_scheduled`

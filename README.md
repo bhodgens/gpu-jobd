@@ -1,55 +1,107 @@
 # gpu-jobd
 
-A small multi-host job scheduler and resource lease broker for GPUs and CPU
-pools. Built for AI agents (MCP) and humans (CLI) that share a handful of
-machines and need to stop tracking GPU ownership by hand.
+A lightweight multi-host GPU/CPU job scheduler for AI agents and humans.
+One Go binary, no Kubernetes, no Slurm, no resident workers: the broker
+launches and tracks jobs on remote hosts over plain SSH.
 
-Not Kubernetes. Not Slurm. One Go binary, SQLite state, SSH transport, no
-resident workers on target hosts.
+## Why
 
-## Problem
+Multiple agents across multiple machines need GPU time at overlapping
+intervals: benchmarks, training runs, inference engines. Manual
+coordination - shared log files, chat negotiation - loses track of who owns
+what. gpu-jobd is the ownership truth:
 
-Multiple agents across multiple hosts need GPU time at different intervals:
-benchmarks, training runs, inference engine launches. Manual coordination
-(shared log files, chat negotiation) loses track of who owns what. gpu-jobd
-is the ownership truth: a FIFO queue per resource, estimated start windows,
-and a broker that launches and tracks jobs over SSH.
+- FIFO queues per resource with backfill (a small job may pass a blocked
+  one only if it finishes before the blocker can start)
+- queue-position ETA per resource, projected from user estimates or the
+  median of past runs (command-signature matching)
+- scheduled runs: `--not-before 03:00`, `--after <jobid>` dependencies
+- interruptible leases: a scheduled benchmark can ask an inference server
+  to release its slot (grace window, then revocation)
+- manual reordering of the queue, fences ("GPU0 off-limits"), and an
+  append-only event log that explains every scheduling decision
+- `why` endpoint: concrete reasons a job has not started ("needs 16000MB
+  free on one gpu; only candidate gpu0 on the target host has 3400MB
+  (foreign pid 31337 holds 33GB)")
 
-## Design decisions (locked)
+## Architecture
 
-1. State store: SQLite (WAL mode) behind a small `Store` interface. Redis is
-   not planned. One broker process serializes all writes; SQLite is the
-   simplest durable choice.
-2. Execution model: executor, not bare leases. The broker launches jobs on
-   target hosts over SSH. No worker daemon is installed on any host.
-   See docs/transport.md for how SSH-only execution works.
-3. Scheduling: FIFO per resource pool with backfill, queue-position ETA
-   (estimates from user or median of past runs), manual reorder,
-   `--not-before` scheduling, `--after` dependencies, and interruptible
-   leases for the "3am swap the model and run the benchmark" pattern.
+One binary, two roles:
 
-## Comparison to existing tools
+- `jobd serve` - the broker. Holds all state in SQLite (WAL mode), runs
+  the scheduling loop, and drives remote hosts over SSH: probes GPU
+  inventory (nvidia-smi / rocm-smi / sysctl), launches jobs detached
+  (survives broker restarts), polls completion via done-marker files, and
+  streams logs. No daemon is installed on target hosts - key-based SSH
+  access is the only requirement. NVIDIA, AMD ROCm, and CPU-pool-only
+  hosts are supported; hosts are hardware-agnostic (requirements are
+  declared as GPU count, VRAM, tags - never hostnames).
+- Everything else - `jobd submit`, `status`, `list`, `estimate`, `why`,
+  `logs`, `cancel`, `move`, `lease`, `fence`, ... - is a thin client over
+  the broker's HTTP API (`JOBD_URL`).
 
-Surveyed 2026-12: musharna/jobd (Python broker + MCP, GPU-index-0-only
-routing, no reservations), chrihop/jobq (single host, Rust), fleetq
-(multi-host gang holds, no MCP), kernex-sbs/gpuscheduler (Go + SSH, no MCP),
-gpuq (per-host queues, advisory only), plus the heavy tier (Slurm, Flux,
-Kueue/Volcano). None combine: Go single binary + MCP-native + SSH-only
-transport + ETA windows + scheduled runs. That is the gap this repo fills.
+Agents talk to the same API through an MCP server (`jobd mcp`, stdio
+JSON-RPC) exposing 16 tools: job_submit, job_status, job_list,
+job_estimate, job_cancel, job_move, job_logs, job_why_not_scheduled,
+hosts, devices, lease_acquire, lease_release, lease_renew, fence_set,
+fence_clear, events.
 
-## Components (planned)
+## Quick start
 
-- `jobd` - broker: HTTP API, SQLite store, scheduler loop, SSH transport.
-- `jobd` CLI subcommands - submit, status, list, cancel, move, logs, hosts,
-  estimate. Same verbs as the MCP tools; `--json` on everything.
-- MCP server - stdio adapter over the same API for agent clients.
+```bash
+go build -o jobd ./cmd/jobd
+
+# start the broker (any one host)
+GPUJOBD_TRANSPORT=ssh ./jobd serve --addr 0.0.0.0:7677 --db ~/.gpu-jobd/state.db
+
+# register hosts (from anywhere that can reach the broker)
+export JOBD_URL=http://broker-host:7677
+./jobd hosts add gpu-box-1 user@gpu-box-1 --tags v100,linux
+./jobd hosts add gpu-box-2 user@gpu-box-2 --tags r9700,linux
+
+# submit work
+./jobd submit --queue gpu --gpus 1 --vram 16g --est 45m -- bash -lc './train.sh'
+./jobd list
+./jobd status 1
+./jobd why 1
+```
+
+Agents (MCP client config):
+
+```json
+{"mcpServers": {"jobd": {"command": "jobd", "args": ["mcp"],
+  "env": {"JOBD_URL": "http://broker-host:7677"}}}}
+```
+
+## Design decisions
+
+- SQLite (WAL, CGO-free driver) over Redis: one broker process serializes
+  all writes; a second daemon buys nothing at this scale.
+- Executor model over SSH, not resident workers: broker pulls inventory
+  and pushes work through pooled SSH connections (golang.org/x/crypto/ssh).
+  A worker transport can be added later behind the same Transport
+  interface for hosts that want push heartbeats.
+- Leases as a first-class object: long-lived processes (inference servers)
+  hold device leases tagged `interruptible`; jobs may declare
+  `--may-preempt interruptible` to take the slot at their scheduled time.
+- Manual reorder always wins; priorities only set initial queue position.
 
 ## Docs
 
-- docs/data-model.md - hosts, devices, jobs, leases, events, schema.
-- docs/api.md - HTTP + CLI + MCP surface.
-- docs/transport.md - SSH-only execution: probe, launch, poll, signal.
+- docs/data-model.md - hosts, devices, jobs, leases, events, queue
+  semantics, fences, ETA
+- docs/api.md - the 16 verbs across HTTP, CLI, and MCP
+- docs/transport.md - SSH-only execution: probe, launch, poll, signal,
+  and the race conditions it handles
 
 ## Status
 
-Design phase. Schema and skeleton next.
+v1 running on a three-host fleet (Linux NVIDIA, Linux ROCm, macOS CPU
+pool). Known gaps are tracked as issues; notable ones: no metal-runtime
+device for Apple GPUs, HTTP-submitted jobs carry no duration signature
+(median ETA falls back to user estimates), preemption applies to the
+strict queue front only.
+
+## License
+
+MIT.

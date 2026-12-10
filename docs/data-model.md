@@ -12,7 +12,7 @@ no resident worker.
 
 | field | notes |
 |---|---|
-| id | stable name, e.g. `gpu-box-1`, `gpu-box-2` |
+| id | stable name, e.g. `gpu-box-1` |
 | ssh_target | user@host (or host alias), port |
 | tags | arch, os, location, any label used for placement |
 | probe_interval_s | per-host override of the global default |
@@ -112,7 +112,7 @@ once history exists, the median of completed durations sharing the job's
 ## Constraints (v1 keep, v2+ extend)
 
 - Exclusivity group: a device may declare `max_concurrent: 1` (the
-  one-HIP-process rule from gpu-box-2).
+  single-process-per-device exclusivity rule).
 - Fences: a device or host may be fenced (unavailable for new admission)
   without being retired - the "GPU0 off-limits until OUT" pattern.
 - v2+ candidates: affinity/anti-affinity, gang multi-host holds.
