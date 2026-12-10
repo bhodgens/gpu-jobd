@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -92,10 +93,12 @@ var logDirRoot = func() string {
 	return filepath.Join(home, ".gpu-jobd", "logs")
 }
 
-// logPathFor composes the documented log path for a job:
-// ~/.gpu-jobd/logs/<jobid>.log (done marker: <log>.done).
+// logPathFor composes the documented log path for a job: ~/.gpu-jobd/logs
+// /<jobid>.log (done marker: <log>.done). The "~/..." form is deliberate:
+// transport maps it to the TARGET's $HOME, so the broker can run on any
+// host (macOS or Linux) without its own absolute path leaking onto remotes.
 func logPathFor(jobID int64) string {
-	return filepath.Join(logDirRoot(), fmt.Sprintf("%d.log", jobID))
+	return path.Join("~", ".gpu-jobd", "logs", fmt.Sprintf("%d.log", jobID))
 }
 
 // RegisterHost upserts the host row, probes it once via the transport,
