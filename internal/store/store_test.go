@@ -436,7 +436,7 @@ func TestSetDeviceProbe(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			st := newTestStore(t)
 
-			hostID, err := st.UpsertHost(mkHost("gpu-box-2"))
+			hostID, err := st.UpsertHost(mkHost("gpu-box-1"))
 			if err != nil {
 				t.Fatalf("UpsertHost error = %v, want nil", err)
 			}
@@ -444,7 +444,7 @@ func TestSetDeviceProbe(t *testing.T) {
 				t.Fatalf("UpsertDevice error = %v, want nil", err)
 			}
 
-			if err := st.SetDeviceProbe("gpu-box-2:gpu0", tt.vramFreeMB, tt.pidSummary, 900); err != nil {
+			if err := st.SetDeviceProbe("gpu-box-1:gpu0", tt.vramFreeMB, tt.pidSummary, 900); err != nil {
 				t.Fatalf("SetDeviceProbe error = %v, want nil", err)
 			}
 

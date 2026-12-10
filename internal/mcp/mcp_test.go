@@ -90,7 +90,7 @@ func staticBody(path string) string {
 	case path == "/v1/events":
 		return `[{"id":1,"entity_type":"job","entity_id":7,"kind":"submitted"}]`
 	case path == "/v1/hosts":
-		return `[{"id":1,"name":"gpu-box-2","state":"up"}]`
+		return `[{"id":1,"name":"gpu-box-1","state":"up"}]`
 	case path == "/v1/devices":
 		return `[{"id":1,"host_id":1,"ext_id":"gpu0","model":"V100","fenced":false}]`
 	case path == "/v1/leases":
@@ -413,7 +413,7 @@ func TestCallLease(t *testing.T) {
 
 	result, e := call(t, f, "lease_acquire", map[string]any{
 		"holder":     "infer-server",
-		"device_ids": []any{"gpu-box-2:gpu0"},
+		"device_ids": []any{"gpu-box-1:gpu0"},
 		"tags":       []any{"interruptible"},
 	})
 	requireNoError(t, e)
@@ -431,7 +431,7 @@ func TestCallLease(t *testing.T) {
 	if body["holder"] != "infer-server" {
 		t.Errorf("holder not forwarded: %v", body)
 	}
-	if ids, ok := body["device_ids"].([]any); !ok || len(ids) != 1 || ids[0] != "gpu-box-2:gpu0" {
+	if ids, ok := body["device_ids"].([]any); !ok || len(ids) != 1 || ids[0] != "gpu-box-1:gpu0" {
 		t.Errorf("device_ids not forwarded: %v", body)
 	}
 
@@ -452,7 +452,7 @@ func TestCallFence(t *testing.T) {
 	f := newFixture(t)
 
 	result, e := call(t, f, "fence_set", map[string]any{
-		"device_ids": []any{"gpu-box-2:gpu0"},
+		"device_ids": []any{"gpu-box-1:gpu0"},
 		"reason":     "ws73 chain owns GPU0",
 		"until":      1765400000,
 	})
