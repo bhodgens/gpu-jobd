@@ -329,12 +329,12 @@ func (s *Service) Hosts() ([]store.Host, error) {
 
 // RegisterHostRequest is the POST /v1/hosts body.
 type RegisterHostRequest struct {
-	Name        string   `json:"name"`
-	SSHTarget   string   `json:"ssh_target"`
-	SSHPort     int      `json:"ssh_port,omitempty"`
-	Tags        []string `json:"tags,omitempty"`
-	Actor       string   `json:"actor,omitempty"`
-	ProbeNow    *bool    `json:"probe_now,omitempty"` // default true
+	Name      string   `json:"name"`
+	SSHTarget string   `json:"ssh_target"`
+	SSHPort   int      `json:"ssh_port,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+	Actor     string   `json:"actor,omitempty"`
+	ProbeNow  *bool    `json:"probe_now,omitempty"` // default true
 }
 
 // RegisterHost upserts a host and probes it immediately (scheduler
