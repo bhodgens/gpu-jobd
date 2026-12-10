@@ -331,9 +331,9 @@ func assembleInventory(out string) (DeviceInventory, error) {
 	inv.CPUCores = cores
 	inv.MemTotalMB = memMB
 
-	if len(inv.Devices) == 0 {
-		return DeviceInventory{}, fmt.Errorf("transport: probe found no devices")
-	}
+	// A host with zero discrete GPUs is valid (CPU-pool-only, e.g. a mac
+	// without nvidia-smi/rocm-smi): the CPU pool device is its schedulable
+	// unit. Only wholly unparseable hosts (no cores) error.
 	return inv, nil
 }
 
