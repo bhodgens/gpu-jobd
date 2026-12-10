@@ -169,6 +169,11 @@ func parseArgs(fs *flag.FlagSet, argv []string) ([]string, error) {
 		if len(rest) == 0 {
 			return pos, nil
 		}
+		// "--" ends flag parsing: everything after is positional verbatim.
+		if rest[0] == "--" {
+			pos = append(pos, rest[1:]...)
+			return pos, nil
+		}
 		// Head of the remainder is a positional; remember it, drop it,
 		// and keep parsing in case more flags follow.
 		pos = append(pos, rest[0])

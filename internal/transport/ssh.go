@@ -170,21 +170,31 @@ func (s *SSH) drop(target string) {
 	}
 }
 
+// remoteLogPath maps the broker-side log path onto the target host:
+// "~/..." becomes "$HOME/..." (quoted tildes do not expand), and an
+// absolute path that starts with the broker's home becomes "$HOME/..."
+// too - the remote home usually differs from the broker's (macOS broker,
+// Linux hosts), and a verbatim broker path would fail remote mkdir.
+func remoteLogPath(p string) string {
+	if strings.HasPrefix(p, "~/") {
+		return "$HOME/" + p[2:]
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(p, home+"/") {
+		return "$HOME/" + p[len(home)+1:]
+	}
+	return p
+}
+
 // Launch starts cmd detached on h, appending output to logPath, records
 // the done-marker (<logPath>.done with "exit=<n>"), and returns the
 // remote pid:
 //
-//	setsid nohup bash -c '<cmd>; echo exit=$? > <done>' >> <log> 2>&1 & echo $!
+//	mkdir -p <dir> && setsid nohup bash -c '<cmd>; echo exit=$? > <done>' >> <log> 2>&1 & echo $!
 //
 // Detachment guarantees the job survives a dropped broker connection; the
 // marker removes the "gone without exit code" race in Poll.
 func (s *SSH) Launch(ctx context.Context, h HostRef, cmd, logPath string) (int, error) {
-	// Expand "~/" to "$HOME/" on the remote side: quoted tildes do not
-	// expand, and Launch must honor broker-side "~/..." log conventions.
-	remotePath := logPath
-	if strings.HasPrefix(remotePath, "~/") {
-		remotePath = "$HOME/" + remotePath[2:]
-	}
+	remotePath := remoteLogPath(logPath)
 	donePath := remotePath + ".done"
 	logDir := remotePath[:strings.LastIndex(remotePath, "/")]
 	remote := fmt.Sprintf(
@@ -205,6 +215,7 @@ func (s *SSH) Launch(ctx context.Context, h HostRef, cmd, logPath string) (int, 
 // the done-marker is checked FIRST (exit code beats PID reuse), then
 // kill -0 liveness.
 func (s *SSH) Poll(ctx context.Context, h HostRef, pid int, donePath string) (JobRuntime, error) {
+	donePath = remoteLogPath(donePath)
 	// 1. Done marker wins: "exit=<n>" proves final state.
 	out, err := s.run(ctx, h, fmt.Sprintf("cat %s 2>/dev/null || true", donePath))
 	if err != nil {
@@ -237,7 +248,7 @@ func (s *SSH) ReadLog(ctx context.Context, h HostRef, logPath string, offset int
 	if offset < 0 {
 		offset = 0
 	}
-	out, err := s.run(ctx, h, fmt.Sprintf("tail -c +%d %s 2>/dev/null || true", offset+1, logPath))
+	out, err := s.run(ctx, h, fmt.Sprintf("tail -c +%d %s 2>/dev/null || true", offset+1, remoteLogPath(logPath)))
 	if err != nil {
 		return nil, 0, err
 	}

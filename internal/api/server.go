@@ -327,7 +327,17 @@ func (s *Service) handleHosts(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, hosts)
+	// snake_case per docs/api.md conventions (store.Host has no JSON tags).
+	out := make([]map[string]any, 0, len(hosts))
+	for _, h := range hosts {
+		out = append(out, map[string]any{
+			"id": h.ID, "name": h.Name, "ssh_target": h.SSHTarget,
+			"ssh_port": h.SSHPort, "tags": h.Tags,
+			"probe_interval_s": h.ProbeIntervalS, "state": h.State,
+			"last_probe_at": h.LastProbeAt,
+		})
+	}
+	writeJSON(w, out)
 }
 
 func (s *Service) handleHostRegister(w http.ResponseWriter, r *http.Request) {
