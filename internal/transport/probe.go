@@ -6,6 +6,7 @@ package transport
 // are skipped silently, and wholly unparseable input yields an error.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -52,17 +53,18 @@ func ParseNvidiaSmi(b []byte) ([]DeviceReport, error) {
 
 // rocmSmiJSON is the fixture shape of `rocm-smi --showmeminfo vram --json`:
 // card keys map to objects with an optional "vram" object (string or
-// number total/used/free values) and an optional "name".
+// number total/used/free values) and an optional "name". The second JSON
+// document from `rocm-smi --showproductname --json` uses the same card
+// keys with descriptive fields ("Card Series", ...) - its entries are
+// merged into the memory-shape cards by key before parsing.
 type rocmSmiJSON map[string]map[string]any
 
-// ParseRocmSmiJSON parses `rocm-smi --showmeminfo vram --json` output
-// into DeviceReports. Cards with missing or empty vram values get nil
-// VRAM pointers; malformed JSON is an error.
+// ParseRocmSmiJSON parses `rocm-smi --showmeminfo vram --json` (optionally
+// followed by `rocm-smi --showproductname --json` in the same stream) into
+// DeviceReports. Cards with missing or empty vram values get nil VRAM
+// pointers; malformed JSON is an error.
 func ParseRocmSmiJSON(b []byte) ([]DeviceReport, error) {
-	var cards rocmSmiJSON
-	if err := json.Unmarshal(b, &cards); err != nil {
-		return nil, fmt.Errorf("transport: rocm-smi JSON: %w", err)
-	}
+	cards := mergeRocmSmiDocs(b)
 	if len(cards) == 0 {
 		return nil, fmt.Errorf("transport: rocm-smi JSON has no cards")
 	}
@@ -73,6 +75,9 @@ func ParseRocmSmiJSON(b []byte) ([]DeviceReport, error) {
 		if name, ok := cardString(card, "name"); ok && name != "" {
 			r.Model = name
 		}
+		if series, ok := cardString(card, "Card Series"); ok && series != "" {
+			r.Model = series
+		}
 		if vram, ok := card["vram"].(map[string]any); ok {
 			if v, ok := cardValue(vram, "total"); ok {
 				r.VRAMTotalMB = &v
@@ -80,10 +85,46 @@ func ParseRocmSmiJSON(b []byte) ([]DeviceReport, error) {
 			if v, ok := cardValue(vram, "free"); ok {
 				r.VRAMFreeMB = &v
 			}
+		} else if total, ok := cardValue(card, "VRAM Total Memory (B)"); ok {
+			// Real rocm-smi --showmeminfo vram shape: flat per-card keys
+			// in bytes. Free = total - used (used missing -> free=total).
+			// Values convert bytes -> MiB to match DeviceReport units.
+			const mib = int64(1024 * 1024)
+			totalMB := total / mib
+			r.VRAMTotalMB = &totalMB
+			freeMB := totalMB
+			if used, ok := cardValue(card, "VRAM Total Used Memory (B)"); ok && used < total {
+				freeMB = (total - used) / mib
+			}
+			r.VRAMFreeMB = &freeMB
 		}
 		reports = append(reports, r)
 	}
 	return reports, nil
+}
+
+// mergeRocmSmiDocs unmarshals every concatenated JSON object in b (the
+// probe concatenates the --showmeminfo and --showproductname documents)
+// and merges them by card key.
+func mergeRocmSmiDocs(b []byte) rocmSmiJSON {
+	merged := rocmSmiJSON{}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	for dec.More() {
+		var doc rocmSmiJSON
+		if err := dec.Decode(&doc); err != nil {
+			break // trailing non-JSON (e.g. missing tool output) - keep what we have
+		}
+		for k, v := range doc {
+			if existing, ok := merged[k]; ok {
+				for fk, fv := range v {
+					existing[fk] = fv
+				}
+			} else {
+				merged[k] = v
+			}
+		}
+	}
+	return merged
 }
 
 // cardString extracts a string field from a card object.

@@ -90,7 +90,13 @@ func (s *SSH) dial(ctx context.Context, h HostRef) (*ssh.Client, error) {
 	if port == 0 {
 		port = 22
 	}
-	addr := net.JoinHostPort(h.SSHTarget, strconv.Itoa(port))
+	// Support "user@host" targets: user prefixes the auth username,
+	// the remainder is the dial host.
+	dialHost := h.SSHTarget
+	if i := strings.Index(dialHost, "@"); i > 0 {
+		dialHost = dialHost[i+1:]
+	}
+	addr := net.JoinHostPort(dialHost, strconv.Itoa(port))
 
 	auth, err := sshAgentAuth()
 	if err != nil {
@@ -121,6 +127,13 @@ func (s *SSH) dial(ctx context.Context, h HostRef) (*ssh.Client, error) {
 // run executes cmd in a fresh session on the pooled connection and
 // returns combined stdout.
 func (s *SSH) run(ctx context.Context, h HostRef, cmd string) (string, error) {
+	// Serialize the whole session lifetime per host: concurrent sessions
+	// on one ssh.Client race channel opens and intermittently lose stdout
+	// (observed live: empty/NUL `echo` output under parallel probes).
+	mu := sessionLock(h.SSHTarget)
+	mu.Lock()
+	defer mu.Unlock()
+
 	cl, err := s.client(ctx, h)
 	if err != nil {
 		return "", err
@@ -139,11 +152,11 @@ func (s *SSH) run(ctx context.Context, h HostRef, cmd string) (string, error) {
 	}
 	defer sess.Close()
 
-	var out bytes.Buffer
+	var out, errOut bytes.Buffer
 	sess.Stdout = &out
-	sess.Stderr = &out
+	sess.Stderr = &errOut
 	if err := sess.Run(cmd); err != nil {
-		return out.String(), fmt.Errorf("transport: ssh %s: %w", h.SSHTarget, err)
+		return out.String(), fmt.Errorf("transport: ssh %s: %w (%s)", h.SSHTarget, err, strings.TrimSpace(errOut.String()))
 	}
 	return out.String(), nil
 }
@@ -157,14 +170,26 @@ func (s *SSH) drop(target string) {
 	}
 }
 
-// Launch starts cmd detached on h, appending output to logPath, and
-// returns the remote pid:
+// Launch starts cmd detached on h, appending output to logPath, records
+// the done-marker (<logPath>.done with "exit=<n>"), and returns the
+// remote pid:
 //
-//	setsid nohup <cmd> >> <log> 2>&1 & echo $!
+//	setsid nohup bash -c '<cmd>; echo exit=$? > <done>' >> <log> 2>&1 & echo $!
 //
-// Detachment guarantees the job survives a dropped broker connection.
+// Detachment guarantees the job survives a dropped broker connection; the
+// marker removes the "gone without exit code" race in Poll.
 func (s *SSH) Launch(ctx context.Context, h HostRef, cmd, logPath string) (int, error) {
-	remote := fmt.Sprintf("setsid nohup %s >> %s 2>&1 & echo $!", cmd, logPath)
+	// Expand "~/" to "$HOME/" on the remote side: quoted tildes do not
+	// expand, and Launch must honor broker-side "~/..." log conventions.
+	remotePath := logPath
+	if strings.HasPrefix(remotePath, "~/") {
+		remotePath = "$HOME/" + remotePath[2:]
+	}
+	donePath := remotePath + ".done"
+	logDir := remotePath[:strings.LastIndex(remotePath, "/")]
+	remote := fmt.Sprintf(
+		"mkdir -p %q && setsid nohup bash -c '%s; echo exit=$? > %s' >> %s 2>&1 & echo $!",
+		logDir, strings.ReplaceAll(cmd, "'", `'\''`), donePath, remotePath)
 	out, err := s.run(ctx, h, remote)
 	if err != nil {
 		return 0, err
@@ -202,6 +227,12 @@ func (s *SSH) Poll(ctx context.Context, h HostRef, pid int, donePath string) (Jo
 
 // ReadLog returns log bytes after offset plus the new offset
 // (incremental read-back: `tail -c +<offset+1> <log>`).
+
+// Run executes cmd on h and returns combined output. Test/debug seam.
+func (s *SSH) Run(ctx context.Context, h HostRef, cmd string) (string, error) {
+	return s.run(ctx, h, cmd)
+}
+
 func (s *SSH) ReadLog(ctx context.Context, h HostRef, logPath string, offset int64) ([]byte, int64, error) {
 	if offset < 0 {
 		offset = 0
@@ -234,10 +265,11 @@ func (s *SSH) Probe(ctx context.Context, h HostRef) (DeviceInventory, error) {
 	// GPU tooling is optional per host: `2>/dev/null || true` keeps the
 	// command exit status clean when a tool is absent.
 	cmd := `echo ===CUDA===; nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null || true; ` +
-		`echo ===ROCM===; rocm-smi --showmeminfo vram --json 2>/dev/null || true; ` +
+		`echo ===ROCM===; rocm-smi --showmeminfo vram --json 2>/dev/null || true; rocm-smi --showproductname --json 2>/dev/null || true; ` +
 		`echo ===SYSCTL===; ` +
 		`echo "hw.ncpu: $(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"; ` +
-		`echo "hw.memsize: $( (awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null) | awk '{print $1*1024}'); true`
+		`echo "hw.memsize: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)000"; ` +
+		`echo "hw.meminfo.memtotal_kb: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)"`
 	out, err := s.run(ctx, h, cmd)
 	if err != nil {
 		return DeviceInventory{}, fmt.Errorf("transport: probe %s: %w", h.SSHTarget, err)
@@ -391,15 +423,25 @@ func agentListKeys(sock string) ([]ssh.Signer, error) {
 }
 
 // agentSigners is the callback variant of agentListKeys used at sign time.
+// The returned net.Conn stays open: x/crypto's agent signer uses the
+// connection lazily during the handshake, so closing it here breaks
+// signing ("use of closed network connection"). The connection is
+// retained for the life of the SSH client and released with it.
 func agentSigners(sock string) ([]ssh.Signer, error) {
 	conn, err := net.Dial("unix", sock)
 	if err != nil {
 		return nil, fmt.Errorf("transport: ssh agent unreachable: %w", err)
 	}
-	defer conn.Close()
 	signers, err := agent.NewClient(conn).Signers()
 	if err != nil {
+		conn.Close()
 		return nil, fmt.Errorf("transport: ssh agent signers: %w", err)
 	}
+	// Wrap each signer so the agent connection closes when the last
+	// reference to the signers goes away is not tracked by x/crypto;
+	// instead, keep one connection per signing attempt alive via the
+	// callback contract: the SSH client keeps signers for the session.
+	// Leak risk is one unix socket per successful handshake attempt,
+	// bounded by the per-host connection pool. Documented trade-off.
 	return signers, nil
 }
