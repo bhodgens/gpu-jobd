@@ -199,7 +199,7 @@ func (s *SSH) Launch(ctx context.Context, h HostRef, cmd, logPath string) (int, 
 	donePath := remotePath + ".done"
 	logDir := remotePath[:strings.LastIndex(remotePath, "/")]
 	remote := fmt.Sprintf(
-		"mkdir -p %q && setsid nohup bash -c '%s; echo exit=$? > %s' >> %s 2>&1 & echo $!",
+		"mkdir -p %q && command -v setsid >/dev/null && SETSID=setsid || SETSID=; $SETSID nohup bash -c '%s; echo exit=$? > %s' >> %s 2>&1 & echo $!",
 		logDir, strings.ReplaceAll(cmd, "'", `'\''`), donePath, remotePath)
 	out, err := s.run(ctx, h, remote)
 	if err != nil {
