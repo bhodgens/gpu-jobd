@@ -31,6 +31,7 @@ func NewServer(svc *Service, addr string) *http.Server {
 	mux.HandleFunc("GET /v1/jobs/{id}/why", svc.handleJobWhy)
 	mux.HandleFunc("GET /v1/events", svc.handleEvents)
 	mux.HandleFunc("GET /v1/hosts", svc.handleHosts)
+	mux.HandleFunc("POST /v1/hosts", svc.handleHostRegister)
 	mux.HandleFunc("GET /v1/devices", svc.handleDevices)
 	mux.HandleFunc("POST /v1/leases", svc.handleLeaseAcquire)
 	mux.HandleFunc("POST /v1/leases/{id}/release", svc.handleLeaseRelease)
@@ -327,6 +328,20 @@ func (s *Service) handleHosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, hosts)
+}
+
+func (s *Service) handleHostRegister(w http.ResponseWriter, r *http.Request) {
+	var body RegisterHostRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, http.StatusBadRequest, "decode body: "+err.Error())
+		return
+	}
+	h, err := s.RegisterHost(body)
+	if err != nil {
+		errJSON(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, h)
 }
 
 // deviceView renders one device with snake_case keys (docs/api.md), with

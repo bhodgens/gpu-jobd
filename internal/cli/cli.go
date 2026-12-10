@@ -669,6 +669,10 @@ func cmdMove(argv []string) int {
 // ---------------------------------------------------------------- fleet
 
 func cmdHosts(argv []string) int {
+	// hosts add <name> <ssh_target> [--port N] [--tags a,b] registers a host.
+	if len(argv) > 0 && argv[0] == "add" {
+		return cmdHostAdd(argv[1:])
+	}
 	fs := newFlagSet("hosts")
 	jf := jsonFlag(fs)
 	if _, err := parseArgs(fs, argv); err != nil {
@@ -695,6 +699,37 @@ func cmdHosts(argv []string) int {
 		})
 	}
 	table([]string{"ID", "NAME", "SSH TARGET", "STATE", "LAST PROBE"}, rows)
+	return exitOK
+}
+
+// cmdHostAdd registers a host: jobd hosts add <name> <ssh_target> [--port N] [--tags a,b]
+func cmdHostAdd(argv []string) int {
+	fs := newFlagSet("hosts add")
+	port := fs.Int("port", 22, "ssh port")
+	tags := fs.String("tags", "", "comma-separated tags")
+	rest, err := parseArgs(fs, argv)
+	if err != nil || len(rest) < 2 {
+		fmt.Fprintln(os.Stdout, "usage: jobd hosts add <name> <ssh_target> [--port N] [--tags a,b]")
+		return exitUse
+	}
+	body := map[string]any{
+		"name":       rest[0],
+		"ssh_target": rest[1],
+		"ssh_port":   *port,
+		"actor":      "cli",
+	}
+	if *tags != "" {
+		body["tags"] = strings.Split(*tags, ",")
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		fmt.Fprintf(os.Stdout, "jobd hosts add: encode body: %v\n", err)
+		return exitUse
+	}
+	if _, code := call("POST", "/v1/hosts", payload, false); code != exitOK {
+		return code
+	}
+	fmt.Fprintf(os.Stdout, "host %s registered\n", rest[0])
 	return exitOK
 }
 

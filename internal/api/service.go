@@ -327,6 +327,49 @@ func (s *Service) Hosts() ([]store.Host, error) {
 	return s.St.ListHosts()
 }
 
+// RegisterHostRequest is the POST /v1/hosts body.
+type RegisterHostRequest struct {
+	Name        string   `json:"name"`
+	SSHTarget   string   `json:"ssh_target"`
+	SSHPort     int      `json:"ssh_port,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	Actor       string   `json:"actor,omitempty"`
+	ProbeNow    *bool    `json:"probe_now,omitempty"` // default true
+}
+
+// RegisterHost upserts a host and probes it immediately (scheduler
+// RegisterHost: upsert + probe + device upserts + state up).
+func (s *Service) RegisterHost(req RegisterHostRequest) (store.Host, error) {
+	if req.Name == "" || req.SSHTarget == "" {
+		return store.Host{}, fmt.Errorf("api: RegisterHost: name and ssh_target are required")
+	}
+	port := req.SSHPort
+	if port == 0 {
+		port = 22
+	}
+	h := store.Host{
+		Name:           req.Name,
+		SSHTarget:      req.SSHTarget,
+		SSHPort:        port,
+		Tags:           req.Tags,
+		State:          "unreachable",
+		ProbeIntervalS: 60,
+	}
+	if err := s.Sched.RegisterHost(h); err != nil {
+		return store.Host{}, fmt.Errorf("api: RegisterHost(%s): %w", req.Name, err)
+	}
+	created, err := s.St.GetHost(req.Name)
+	if err != nil {
+		return store.Host{}, fmt.Errorf("api: RegisterHost(%s): read back: %w", req.Name, err)
+	}
+	_ = s.St.AddEvent(store.Event{
+		Ts: time.Now().Unix(), Actor: req.Actor, Type: "store_decision",
+		EntityType: "host", EntityID: created.ID,
+		Detail: map[string]any{"action": "host_registered", "ssh_target": req.SSHTarget},
+	})
+	return *created, nil
+}
+
 // Devices lists the full device inventory with the fence overlay applied:
 // a device under an active fence (or fenced at the device row) reports
 // fenced:true point-in-time.
