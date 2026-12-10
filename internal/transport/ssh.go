@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -400,23 +401,57 @@ func sshUser(target string) string {
 	return ""
 }
 
-// sshAgentAuth returns public-key auth via the local SSH agent. The
-// returned callback opens a fresh agent connection per signing attempt.
+// sshAgentAuth returns public-key auth via the local SSH agent, falling
+// back to the default identity files (~/.ssh/id_ed25519, id_rsa, ...) when
+// no agent is available (headless brokers, systemd services). Returned
+// signers are parsed once; encrypted keys without a passphraseless copy
+// are skipped.
 func sshAgentAuth() (ssh.AuthMethod, error) {
 	sock := os.Getenv("SSH_AUTH_SOCK")
-	if sock == "" {
-		return nil, fmt.Errorf("transport: SSH_AUTH_SOCK not set; key-based auth required")
+	if sock != "" {
+		trial, err := agentListKeys(sock)
+		if err == nil && len(trial) > 0 {
+			return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+				return agentSigners(sock)
+			}), nil
+		}
 	}
-	trial, err := agentListKeys(sock)
+	// No usable agent: fall back to ~/.ssh identity files.
+	signers, err := defaultKeySigners()
+	if err != nil {
+		if sock == "" {
+			return nil, fmt.Errorf("transport: SSH_AUTH_SOCK not set and no default keys: %w", err)
+		}
+		return nil, fmt.Errorf("transport: ssh agent unusable and no default keys: %w", err)
+	}
+	return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) { return signers, nil }), nil
+}
+
+// defaultKeySigners parses passphraseless default identity files.
+func defaultKeySigners() ([]ssh.Signer, error) {
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
-	if len(trial) == 0 {
-		return nil, fmt.Errorf("transport: ssh agent has no keys")
+	names := []string{"id_ed25519", "id_ecdsa", "id_rsa"}
+	var signers []ssh.Signer
+	var lastErr error
+	for _, n := range names {
+		b, err := os.ReadFile(filepath.Join(home, ".ssh", n))
+		if err != nil {
+			continue
+		}
+		s, err := ssh.ParsePrivateKey(b)
+		if err != nil {
+			lastErr = err // encrypted or malformed; keep trying others
+			continue
+		}
+		signers = append(signers, s)
 	}
-	return ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
-		return agentSigners(sock)
-	}), nil
+	if len(signers) == 0 {
+		return nil, fmt.Errorf("no usable identity: %w", lastErr)
+	}
+	return signers, nil
 }
 
 // agentListKeys lists agent keys without keeping the connection open.
