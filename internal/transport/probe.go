@@ -18,7 +18,21 @@ import (
 // Header lines, blank lines, and malformed rows are skipped without
 // error; input with no valid GPU rows is an error.
 func ParseNvidiaSmi(b []byte) ([]DeviceReport, error) {
+	reports, _, err := ParseNvidiaSmiWithUUIDs(b)
+	return reports, err
+}
+
+// ParseNvidiaSmiWithUUIDs parses nvidia-smi GPU CSV output that carries an
+// optional 5th `gpu_uuid` column
+// (`--query-gpu=index,name,memory.total,memory.free,gpu_uuid`). It returns
+// the DeviceReports (UUID populated when the column is present) plus a
+// gpu_uuid -> device Key map used to attribute compute-app rows from
+// `nvidia-smi --query-compute-apps=gpu_uuid,...` to probed devices.
+// 4-field rows (no uuid column) parse exactly as in ParseNvidiaSmi and
+// simply contribute no uuid mapping.
+func ParseNvidiaSmiWithUUIDs(b []byte) ([]DeviceReport, map[string]string, error) {
 	var reports []DeviceReport
+	uuidToKey := make(map[string]string)
 	for _, line := range strings.Split(string(b), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -37,18 +51,77 @@ func ParseNvidiaSmi(b []byte) ([]DeviceReport, error) {
 			continue
 		}
 		t, f := total, free // capture for pointers
-		reports = append(reports, DeviceReport{
+		r := DeviceReport{
 			Key:         strings.TrimSpace(fields[0]),
 			Model:       strings.TrimSpace(fields[1]),
 			Runtime:     "cuda",
 			VRAMTotalMB: &t,
 			VRAMFreeMB:  &f,
-		})
+		}
+		if len(fields) >= 5 {
+			r.UUID = strings.TrimSpace(fields[4])
+			if r.UUID != "" && !strings.EqualFold(r.UUID, "[N/A]") {
+				uuidToKey[r.UUID] = r.Key
+			}
+		}
+		reports = append(reports, r)
 	}
 	if len(reports) == 0 {
-		return nil, fmt.Errorf("transport: nvidia-smi output has no valid GPU rows")
+		return nil, nil, fmt.Errorf("transport: nvidia-smi output has no valid GPU rows")
 	}
-	return reports, nil
+	return reports, uuidToKey, nil
+}
+
+// ForeignCatchAllKey is the map key used by the foreign-process parsers
+// for processes that cannot be attributed to a specific probed device.
+// assembleInventory routes everything under this key (and any key that
+// matches no device) into DeviceInventory.HostForeign instead of lying
+// about which card holds the process.
+const ForeignCatchAllKey = "*"
+
+// ParseNvidiaApps parses `nvidia-smi --query-compute-apps=gpu_uuid,pid,
+// process_name,used_memory --format=csv,noheader,nounits` output into
+// foreign processes keyed by device Key (via the uuidToKey mapping built
+// from the main nvidia-smi query). Processes whose gpu_uuid is not in the
+// mapping are returned under ForeignCatchAllKey rather than guessed.
+//
+// The parser is tolerant: header/blank/malformed rows are skipped, a
+// non-numeric used_memory ("[N/A]") yields VRAMMB 0, and process names
+// containing commas survive. Rows with no parseable pid are dropped.
+// A wholly empty output (tool absent or no processes — both arrive as an
+// empty section because the probe command ends in `|| true`) yields a nil
+// map: unknown occupancy, distinct from a non-nil map with no rows.
+func ParseNvidiaApps(b []byte, uuidToKey map[string]string) (map[string][]ForeignProcess, error) {
+	var out map[string][]ForeignProcess
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, ",")
+		if len(fields) < 4 {
+			continue // header, garbage, or truncated row
+		}
+		uuid := strings.TrimSpace(fields[0])
+		pid, err := strconv.Atoi(strings.TrimSpace(fields[1]))
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string][]ForeignProcess)
+		}
+		key, ok := uuidToKey[uuid]
+		if !ok {
+			key = ForeignCatchAllKey
+		}
+		// used_memory is the last column; everything between the pid
+		// and it is the process name (nvidia quotes none, and names may
+		// contain commas).
+		mem, _ := strconv.ParseInt(strings.TrimSpace(fields[len(fields)-1]), 10, 64)
+		name := strings.TrimSpace(strings.Join(fields[2:len(fields)-1], ","))
+		out[key] = append(out[key], ForeignProcess{PID: pid, Name: name, VRAMMB: mem})
+	}
+	return out, nil
 }
 
 // rocmSmiJSON is the fixture shape of `rocm-smi --showmeminfo vram --json`:
@@ -101,6 +174,102 @@ func ParseRocmSmiJSON(b []byte) ([]DeviceReport, error) {
 		reports = append(reports, r)
 	}
 	return reports, nil
+}
+
+// ParseRocmPIDsJSON parses `rocm-smi --showpids --json` output into
+// foreign processes. Tool versions differ (entries nested under a
+// "taskinfo" object, keyed by pid or by engine index, or flat at the top
+// level), so the walk is structural: any JSON object that carries a
+// parseable "pid" field becomes a ForeignProcess, taking "process_name"
+// (or "name") when present. VRAM usage is not reliably reported by
+// --showpids, so VRAMMB stays 0 (unknown) unless a numeric
+// "memory_usage" field is present and parseable.
+//
+// Card attribution: an entry naming its card via a "card" field that
+// matches one of the probed card keys (rocm device keys are "card0"...)
+// is keyed by that card; everything else is keyed under
+// ForeignCatchAllKey ("*", host-wide) so unattributed processes become
+// visible without lying about which card holds them. Malformed JSON is
+// an error; valid JSON with no process entries yields a nil map (unknown,
+// matching the nvidia parser's contract for absent tool output).
+func ParseRocmPIDsJSON(b []byte) (map[string][]ForeignProcess, error) {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 {
+		return nil, nil // tool absent or silent (`|| true`): occupancy unknown
+	}
+	var root any
+	if err := json.Unmarshal(b, &root); err != nil {
+		return nil, fmt.Errorf("transport: rocm-smi --showpids JSON: %w", err)
+	}
+	out := make(map[string][]ForeignProcess)
+	walkRocmPIDs(root, out)
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// walkRocmPIDs recursively visits JSON objects, collecting any that look
+// like a process entry (have a numeric "pid" field). Visits are
+// depth-first; an entry object's own children are not re-visited as
+// entries, so nesting oddities cannot double-count.
+func walkRocmPIDs(v any, out map[string][]ForeignProcess) {
+	switch node := v.(type) {
+	case map[string]any:
+		if fp, key, ok := rocmPidEntry(node); ok {
+			out[key] = append(out[key], fp)
+			return
+		}
+		for _, child := range node {
+			walkRocmPIDs(child, out)
+		}
+	case []any:
+		for _, child := range node {
+			walkRocmPIDs(child, out)
+		}
+	}
+}
+
+// rocmPidEntry converts an object with a parseable "pid" field into a
+// ForeignProcess plus its attribution key (card key or
+// ForeignCatchAllKey). ok is false for non-process objects.
+func rocmPidEntry(obj map[string]any) (ForeignProcess, string, bool) {
+	pid, ok := rocmPidNumber(obj["pid"])
+	if !ok || pid <= 0 {
+		return ForeignProcess{}, "", false
+	}
+	fp := ForeignProcess{PID: pid}
+	for _, nameField := range []string{"process_name", "name"} {
+		if s, ok := obj[nameField].(string); ok && strings.TrimSpace(s) != "" {
+			fp.Name = strings.TrimSpace(s)
+			break
+		}
+	}
+	if mem, ok := cardValue(obj, "memory_usage"); ok && mem > 0 {
+		fp.VRAMMB = mem
+	}
+	key := ForeignCatchAllKey
+	if card, ok := obj["card"].(string); ok && strings.HasPrefix(card, "card") {
+		key = card
+	}
+	return fp, key, true
+}
+
+// rocmPidNumber accepts a pid encoded as a JSON number or a numeric
+// string (rocm-smi emits both across versions).
+func rocmPidNumber(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int(n), n >= 1
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil {
+			return 0, false
+		}
+		return parsed, parsed >= 1
+	default:
+		return 0, false
+	}
 }
 
 // mergeRocmSmiDocs unmarshals every concatenated JSON object in b (the

@@ -25,6 +25,23 @@ type DeviceReport struct {
 	Runtime     string // "cuda" | "rocm"
 	VRAMTotalMB *int64
 	VRAMFreeMB  *int64
+	// UUID is the accelerator's stable hardware UUID when the probe
+	// could resolve one (nvidia-smi gpu_uuid). Empty means unknown.
+	UUID string
+	// ForeignPIDs lists compute processes on this device that the
+	// broker does not manage. Optional: nil means occupancy is
+	// UNKNOWN for this device, not "no foreign processes" — a host
+	// without nvidia-smi compute-apps support reports nil, never an
+	// empty-but-trusted slice.
+	ForeignPIDs []ForeignProcess
+}
+
+// ForeignProcess is one GPU compute process observed on a device that
+// the broker did not launch (occupancy visibility for the scheduler).
+type ForeignProcess struct {
+	PID    int
+	Name   string
+	VRAMMB int64 // VRAM used in MiB; 0 means unknown/not reported
 }
 
 // DeviceInventory is the full probe result for a host.
@@ -32,6 +49,11 @@ type DeviceInventory struct {
 	Devices    []DeviceReport
 	CPUCores   int
 	MemTotalMB int64
+	// HostForeign holds foreign processes whose owning card could not
+	// be attributed by the probe (e.g. rocm-smi --showpids without a
+	// card field). They are visible host-wide without lying about
+	// which device they occupy. nil means no occupancy data collected.
+	HostForeign []ForeignProcess
 }
 
 // JobRuntime is the outcome of a Poll. Status is one of

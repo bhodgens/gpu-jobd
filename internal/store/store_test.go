@@ -173,14 +173,14 @@ func TestSchemaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query meta schema_version error = %v, want nil", err)
 	}
-	if version != "001" {
-		t.Fatalf("schema_version = %q, want %q", version, "001")
+	if version != "002" {
+		t.Fatalf("schema_version = %q, want %q", version, "002")
 	}
 
 	// The embedded migration list must exist and be ordered.
 	migs := store.Migrations()
-	if len(migs) == 0 {
-		t.Fatal("Migrations() is empty, want at least 001_init")
+	if len(migs) < 2 {
+		t.Fatalf("Migrations() len = %d, want >= 2 (001_init + 002_watchdog)", len(migs))
 	}
 }
 

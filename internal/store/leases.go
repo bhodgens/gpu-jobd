@@ -11,14 +11,14 @@ import (
 
 // ---------------------------------------------------------------- lease
 
-const leaseCols = `id, holder, device_ids, tags, acquired_at, released_at, state`
+const leaseCols = `id, holder, device_ids, tags, acquired_at, released_at, expires_at, state`
 
 func scanLease(row rowScanner) (*Lease, error) {
 	var l Lease
 	var deviceIDs, tags string
-	var releasedAt sql.NullInt64
+	var releasedAt, expiresAt sql.NullInt64
 	if err := row.Scan(&l.ID, &l.Holder, &deviceIDs, &tags, &l.AcquiredAt,
-		&releasedAt, &l.State); err != nil {
+		&releasedAt, &expiresAt, &l.State); err != nil {
 		return nil, err
 	}
 	l.DeviceIDs = unmarshalStrings(deviceIDs)
@@ -26,6 +26,10 @@ func scanLease(row rowScanner) (*Lease, error) {
 	if releasedAt.Valid {
 		v := releasedAt.Int64
 		l.ReleasedAt = &v
+	}
+	if expiresAt.Valid {
+		v := expiresAt.Int64
+		l.ExpiresAt = &v
 	}
 	return &l, nil
 }
@@ -43,9 +47,9 @@ func (s *sqliteStore) CreateLease(l Lease) (int64, error) {
 	if state == "" {
 		state = "held"
 	}
-	res, err := s.db.Exec(`INSERT INTO lease (holder, device_ids, tags, acquired_at, released_at, state)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		l.Holder, deviceIDs, tags, l.AcquiredAt, l.ReleasedAt, state)
+	res, err := s.db.Exec(`INSERT INTO lease (holder, device_ids, tags, acquired_at, released_at, expires_at, state)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		l.Holder, deviceIDs, tags, l.AcquiredAt, l.ReleasedAt, l.ExpiresAt, state)
 	if err != nil {
 		return 0, fmt.Errorf("store: CreateLease: %w", err)
 	}
@@ -66,6 +70,57 @@ func (s *sqliteStore) ReleaseLease(id int64, to string, ts int64) error {
 		return fmt.Errorf("store: ReleaseLease(%d): lease not held", id)
 	}
 	return nil
+}
+
+// SetLeaseExpiry stamps/updates the TTL on a lease. Unknown id -> error.
+func (s *sqliteStore) SetLeaseExpiry(leaseID int64, expiresAt int64) error {
+	res, err := s.db.Exec(`UPDATE lease SET expires_at = ? WHERE id = ?`, expiresAt, leaseID)
+	if err != nil {
+		return fmt.Errorf("store: SetLeaseExpiry(%d): %w", leaseID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("store: SetLeaseExpiry(%d): lease not found", leaseID)
+	}
+	return nil
+}
+
+// ExpireLeases transitions every held lease whose TTL is strictly in the
+// past (expires_at < now; expires_at == now is NOT expired) to 'expired',
+// stamping released_at = now, and returns the expired lease ids. Expired
+// leases drop out of ActiveLeases, freeing their devices for admission.
+func (s *sqliteStore) ExpireLeases(now int64) ([]int64, error) {
+	rows, err := s.db.Query(`SELECT id FROM lease
+		WHERE state = 'held' AND expires_at IS NOT NULL AND expires_at < ?
+		ORDER BY id`, now)
+	if err != nil {
+		return nil, fmt.Errorf("store: ExpireLeases: %w", err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: ExpireLeases scan: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: ExpireLeases rows: %w", err)
+	}
+	for _, id := range ids {
+		// Held-only CAS: a concurrent ReleaseLease wins and this sweep skips it.
+		res, err := s.db.Exec(`UPDATE lease SET state = 'expired', released_at = ?
+			WHERE id = ? AND state = 'held'`, now, id)
+		if err != nil {
+			return nil, fmt.Errorf("store: ExpireLeases(%d): %w", id, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			// No longer held between SELECT and UPDATE: not an expiry this sweep.
+			continue
+		}
+	}
+	return ids, nil
 }
 
 func (s *sqliteStore) ActiveLeases() ([]Lease, error) {

@@ -65,6 +65,11 @@ type Scheduler struct {
 	// internal/scheduler/cancel.go); PollOnce settles them to canceled.
 	cancelMu  sync.Mutex
 	canceling map[int64]bool
+
+	// wdPending records watchdog escalations in flight (TERM sent, awaiting
+	// observed death or the KILL grace deadline); see watchdog.go.
+	wdMu      sync.Mutex
+	wdPending map[int64]wdPending
 }
 
 // New returns a Scheduler over st and tp, applying option defaults.
@@ -78,7 +83,7 @@ func New(st store.Store, tp transport.Transport, opts Options) *Scheduler {
 	if opts.GraceTermS <= 0 {
 		opts.GraceTermS = 10
 	}
-	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string), canceling: make(map[int64]bool)}
+	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string), canceling: make(map[int64]bool), wdPending: make(map[int64]wdPending)}
 }
 
 // WhyNotScheduled lives in gates.go (02-gates-eta) alongside WhyDetail;
@@ -533,6 +538,12 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 		return err
 	}
 
+	// Watchdog sweep: TTL-breached leases expire before this tick's polls,
+	// freeing their devices for the next admission pass.
+	if err := s.leaseExpirySweep(now); err != nil {
+		return fmt.Errorf("scheduler: lease expiry sweep: %w", err)
+	}
+
 	// Launch admitted jobs: admitted -> running with pid + started_at.
 	pending, err := s.st.ListJobs("admitted", "")
 	if err != nil {
@@ -579,6 +590,13 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 		if !ok {
 			return fmt.Errorf("scheduler: poll job %d: host %d unknown", j.ID, *j.HostID)
 		}
+		// Watchdog state machine first: it may settle the job (grace KILL)
+		// or mark it as under escalation so an observed death settles to
+		// timed_out instead of done/failed/canceled.
+		wdActive, wdSettled := s.runWatchdog(ctx, j, now, refs)
+		if wdSettled {
+			continue
+		}
 		donePath := j.LogPath + ".done"
 		rt, err := s.tp.Poll(ctx, ref, *j.RemotePID, donePath)
 		if err != nil {
@@ -586,6 +604,16 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 		}
 		switch rt.Status {
 		case "exited":
+			// A watchdog-escalated process that died to TERM/KILL is a
+			// timeout, not a completion; no duration sample (the run was
+			// truncated, it would poison the ETA median).
+			if wdActive {
+				p, _ := s.takePending(j.ID)
+				if err := s.settleWatchdog(j, now, p.reason); err != nil {
+					return err
+				}
+				continue
+			}
 			code := 0
 			if rt.ExitCode != nil {
 				code = *rt.ExitCode
@@ -619,6 +647,13 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 			})
 			s.recordSample(j, now)
 		case "gone":
+			if wdActive {
+				p, _ := s.takePending(j.ID)
+				if err := s.settleWatchdog(j, now, p.reason); err != nil {
+					return err
+				}
+				continue
+			}
 			to := "failed"
 			if s.isCanceling(j.ID) {
 				to = "canceled"

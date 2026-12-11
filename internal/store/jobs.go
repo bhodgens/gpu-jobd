@@ -10,8 +10,9 @@ import (
 
 const jobCols = `id, idempotency_key, queue, requirements, command, is_shell,
 	submitter, priority, est_duration_s, signature, not_before, depends_on,
-	may_preempt_tags, deadline_s, state, host_id, device_ids, remote_pid,
-	log_path, exit_code, started_at, ended_at, queued_at, created_at`
+	may_preempt_tags, deadline_s, last_beat_at, stall_after_s, state, host_id,
+	device_ids, remote_pid, log_path, exit_code, started_at, ended_at,
+	queued_at, created_at`
 
 // scanJob scans one job row. command/device_ids/may_preempt_tags are JSON
 // columns; requirements is a JSON object.
@@ -19,7 +20,7 @@ func scanJob(row rowScanner) (*Job, error) {
 	var j Job
 	var idemKey, reqJSON, cmdJSON, mayPreempt, deviceIDs string
 	var isShell int
-	var estDur, notBefore, dependsOn, deadline sql.NullInt64
+	var estDur, notBefore, dependsOn, deadline, lastBeat, stallAfter sql.NullInt64
 	var hostID sql.NullInt64
 	var remotePID sql.NullInt64
 	var exitCode sql.NullInt64
@@ -27,7 +28,8 @@ func scanJob(row rowScanner) (*Job, error) {
 
 	if err := row.Scan(&j.ID, &idemKey, &j.Queue, &reqJSON, &cmdJSON, &isShell,
 		&j.Submitter, &j.Priority, &estDur, &j.Signature, &notBefore, &dependsOn,
-		&mayPreempt, &deadline, &j.State, &hostID, &deviceIDs, &remotePID,
+		&mayPreempt, &deadline, &lastBeat, &stallAfter, &j.State, &hostID,
+		&deviceIDs, &remotePID,
 		&j.LogPath, &exitCode, &startedAt, &endedAt, &j.QueuedAt, &j.CreatedAt); err != nil {
 		return nil, err
 	}
@@ -51,6 +53,14 @@ func scanJob(row rowScanner) (*Job, error) {
 	if deadline.Valid {
 		v := deadline.Int64
 		j.DeadlineS = &v
+	}
+	if lastBeat.Valid {
+		v := lastBeat.Int64
+		j.LastBeatAt = &v
+	}
+	if stallAfter.Valid {
+		v := stallAfter.Int64
+		j.StallAfterS = &v
 	}
 	if hostID.Valid {
 		v := hostID.Int64
@@ -126,6 +136,7 @@ func (s *sqliteStore) CreateJob(j Job) (int64, error) {
 		state = "queued"
 	}
 	var estDur, notBefore, dependsOn, deadline, hostID, remotePID, exitCode, startedAt, endedAt any
+	var lastBeat, stallAfter any
 	if j.EstDurationS != nil {
 		estDur = *j.EstDurationS
 	}
@@ -137,6 +148,12 @@ func (s *sqliteStore) CreateJob(j Job) (int64, error) {
 	}
 	if j.DeadlineS != nil {
 		deadline = *j.DeadlineS
+	}
+	if j.LastBeatAt != nil {
+		lastBeat = *j.LastBeatAt
+	}
+	if j.StallAfterS != nil {
+		stallAfter = *j.StallAfterS
 	}
 	if j.HostID != nil {
 		hostID = *j.HostID
@@ -157,12 +174,13 @@ func (s *sqliteStore) CreateJob(j Job) (int64, error) {
 	res, err := s.db.Exec(`INSERT INTO job
 		(idempotency_key, queue, requirements, command, is_shell, submitter,
 		 priority, est_duration_s, signature, not_before, depends_on,
-		 may_preempt_tags, deadline_s, state, host_id, device_ids, remote_pid,
+		 may_preempt_tags, deadline_s, last_beat_at, stall_after_s, state,
+		 host_id, device_ids, remote_pid,
 		 log_path, exit_code, started_at, ended_at, queued_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		idemKey, queue, reqJSON, cmdJSON, boolInt(j.IsShell), j.Submitter,
 		priority, estDur, j.Signature, notBefore, dependsOn,
-		mayPreempt, deadline, state, hostID, deviceIDs, remotePID,
+		mayPreempt, deadline, lastBeat, stallAfter, state, hostID, deviceIDs, remotePID,
 		j.LogPath, exitCode, startedAt, endedAt, j.QueuedAt, j.CreatedAt)
 	if err != nil {
 		return 0, fmt.Errorf("store: CreateJob: %w", err)
@@ -302,13 +320,14 @@ func (s *sqliteStore) TransitionJob(id int64, from, to string, ts int64, mutator
 		if _, err := tx.Exec(`UPDATE job SET
 				requirements = ?, command = ?, is_shell = ?, priority = ?,
 				est_duration_s = ?, signature = ?, not_before = ?, depends_on = ?,
-				may_preempt_tags = ?, deadline_s = ?, host_id = ?, device_ids = ?,
+				may_preempt_tags = ?, deadline_s = ?, last_beat_at = ?,
+				stall_after_s = ?, host_id = ?, device_ids = ?,
 				remote_pid = ?, log_path = ?, exit_code = ?, started_at = ?,
 				ended_at = ?
 			WHERE id = ?`,
 			reqJSON, cmdJSON, boolInt(j.IsShell), j.Priority,
 			j.EstDurationS, j.Signature, j.NotBefore, j.DependsOn,
-			mayPreempt, j.DeadlineS, hostID, deviceIDs,
+			mayPreempt, j.DeadlineS, j.LastBeatAt, j.StallAfterS, hostID, deviceIDs,
 			remotePID, j.LogPath, exitCode, startedAt, endedAt,
 			id); err != nil {
 			return fmt.Errorf("store: TransitionJob(%d): persist mutators: %w", id, err)
@@ -317,6 +336,19 @@ func (s *sqliteStore) TransitionJob(id int64, from, to string, ts int64, mutator
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: TransitionJob(%d): commit: %w", id, err)
+	}
+	return nil
+}
+
+// Beat records a progress heartbeat for a job: updates last_beat_at only
+// (the progress file on the target is untouched). Unknown id -> error.
+func (s *sqliteStore) Beat(jobID int64, ts int64) error {
+	res, err := s.db.Exec(`UPDATE job SET last_beat_at = ? WHERE id = ?`, ts, jobID)
+	if err != nil {
+		return fmt.Errorf("store: Beat(%d): %w", jobID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("store: Beat(%d): job not found", jobID)
 	}
 	return nil
 }

@@ -66,6 +66,8 @@ type Job struct {
 	NotBefore, DependsOn  *int64 // unix s UTC
 	MayPreemptTags        []string
 	DeadlineS             *int64
+	LastBeatAt            *int64 // progress heartbeat (unix s UTC), watchdog stall input
+	StallAfterS           *int64 // stall threshold; NULL = no stall watchdog
 	State                 string // queued|admitted|running|done|failed|canceled|preempted|timed_out
 	HostID                *int64
 	DeviceIDs             []string
@@ -82,6 +84,7 @@ type Lease struct {
 	DeviceIDs, Tags []string
 	AcquiredAt      int64
 	ReleasedAt      *int64
+	ExpiresAt       *int64 // TTL; NULL = no expiry. Past -> 'expired' via ExpireLeases
 	State           string // held|released|revoked|expired
 }
 
@@ -119,6 +122,9 @@ type Store interface {
 	CreateLease(l Lease) (int64, error)
 	ReleaseLease(id int64, to string, ts int64) error // released|revoked|expired
 	ActiveLeases() ([]Lease, error)
+	Beat(jobID int64, ts int64) error // record a progress heartbeat
+	SetLeaseExpiry(leaseID int64, expiresAt int64) error
+	ExpireLeases(now int64) ([]int64, error) // held AND expires_at < now -> expired, returns ids
 	SetFence(f Fence) (int64, error)
 	ClearFence(id int64, ts int64) error
 	ActiveFences() ([]Fence, error)

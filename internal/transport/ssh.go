@@ -268,16 +268,19 @@ func (s *SSH) Signal(ctx context.Context, h HostRef, pid int, sig string) error 
 
 // Probe collects the DeviceInventory for h by running the probe command
 // shapes from docs/transport.md over the pooled connection: per-runtime
-// GPU queries (nvidia-smi for cuda, rocm-smi for rocm), then CPU and
-// memory counts. Any probe failure is an error; the caller decides to
-// mark the host unreachable.
+// GPU queries (nvidia-smi for cuda, rocm-smi for rocm), foreign-process
+// occupancy queries (nvidia-smi compute-apps, rocm-smi --showpids), then
+// CPU and memory counts. Any probe failure is an error; the caller
+// decides to mark the host unreachable.
 func (s *SSH) Probe(ctx context.Context, h HostRef) (DeviceInventory, error) {
-	// Combined GPU + CPU + mem query in one round trip, with explicit
-	// section markers so the aggregation can split the output reliably.
-	// GPU tooling is optional per host: `2>/dev/null || true` keeps the
-	// command exit status clean when a tool is absent.
-	cmd := `echo ===CUDA===; nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null || true; ` +
+	// Combined GPU + occupancy + CPU + mem query in one round trip, with
+	// explicit section markers so the aggregation can split the output
+	// reliably. GPU tooling is optional per host: `2>/dev/null || true`
+	// keeps the command exit status clean when a tool is absent.
+	cmd := `echo ===CUDA===; nvidia-smi --query-gpu=index,name,memory.total,memory.free,gpu_uuid --format=csv,noheader,nounits 2>/dev/null || true; ` +
+		`echo ===CUDA_APPS===; nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true; ` +
 		`echo ===ROCM===; rocm-smi --showmeminfo vram --json 2>/dev/null || true; rocm-smi --showproductname --json 2>/dev/null || true; ` +
+		`echo ===ROCM_PIDS===; rocm-smi --showpids --json 2>/dev/null || true; ` +
 		`echo ===SYSCTL===; ` +
 		`echo "hw.ncpu: $(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"; ` +
 		`echo "hw.memsize: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)000"; ` +
@@ -296,25 +299,35 @@ func (s *SSH) Probe(ctx context.Context, h HostRef) (DeviceInventory, error) {
 
 // probe section markers echoed by SSH.Probe.
 const (
-	secCUDA   = "===CUDA==="
-	secROCM   = "===ROCM==="
-	secSysctl = "===SYSCTL==="
+	secCUDA     = "===CUDA==="
+	secCUDAApps = "===CUDA_APPS==="
+	secROCM     = "===ROCM==="
+	secRocmPIDs = "===ROCM_PIDS==="
+	secSysctl   = "===SYSCTL==="
 )
 
 // assembleInventory splits marker-delimited probe output into its
-// nvidia-smi CSV, rocm-smi JSON, and sysctl sections and parses each.
-// Absent or malformed sections are tolerated; a host with no parseable
-// CPU info or no devices is an error.
+// nvidia-smi CSV, nvidia compute-apps CSV, rocm-smi JSON, rocm --showpids
+// JSON, and sysctl sections and parses each. Absent or malformed sections
+// are tolerated; a host with no parseable CPU info or no devices is an
+// error. Foreign processes are attributed per device when the probe can
+// tie them to a probed card (via gpu_uuid / card field); everything the
+// probe cannot attribute lands in DeviceInventory.HostForeign.
 func assembleInventory(out string) (DeviceInventory, error) {
 	var inv DeviceInventory
 
 	sections := splitProbeSections(out)
 
+	// uuid -> device key mapping built while parsing the nvidia section,
+	// used to attribute compute-apps rows to devices.
+	var uuidToKey map[string]string
+
 	if len(sections[secCUDA]) > 0 {
-		cuda, err := ParseNvidiaSmi([]byte(sections[secCUDA]))
+		cuda, keyMap, err := ParseNvidiaSmiWithUUIDs([]byte(sections[secCUDA]))
 		if err != nil {
 			return DeviceInventory{}, err
 		}
+		uuidToKey = keyMap
 		inv.Devices = append(inv.Devices, cuda...)
 	}
 	if len(sections[secROCM]) > 0 {
@@ -324,6 +337,19 @@ func assembleInventory(out string) (DeviceInventory, error) {
 		}
 		inv.Devices = append(inv.Devices, rocm...)
 	}
+
+	// Foreign-process attribution. A parser returning a nil map means the
+	// occupancy query produced no rows (tool absent OR nothing running -
+	// indistinguishable over `|| true`), so device ForeignPIDs stay nil:
+	// unknown, never a trusted "empty-ok".
+	var unattributed []ForeignProcess
+	if apps, err := ParseNvidiaApps([]byte(sections[secCUDAApps]), uuidToKey); err == nil && apps != nil {
+		unattributed = append(unattributed, attachForeign(&inv, apps)...)
+	}
+	if pids, err := ParseRocmPIDsJSON([]byte(sections[secRocmPIDs])); err == nil && pids != nil {
+		unattributed = append(unattributed, attachForeign(&inv, pids)...)
+	}
+	inv.HostForeign = unattributed
 
 	cores, memMB, err := ParseSysctl([]byte(sections[secSysctl]))
 	if err != nil {
@@ -338,15 +364,44 @@ func assembleInventory(out string) (DeviceInventory, error) {
 	return inv, nil
 }
 
+// attachForeign places keyed foreign processes onto matching devices and
+// returns the processes that could not be attributed to any probed
+// device (catch-all key "*" or an unknown card key).
+func attachForeign(inv *DeviceInventory, byKey map[string][]ForeignProcess) []ForeignProcess {
+	var host []ForeignProcess
+	for key, procs := range byKey {
+		attached := false
+		if key != ForeignCatchAllKey {
+			for i := range inv.Devices {
+				if inv.Devices[i].Key == key {
+					inv.Devices[i].ForeignPIDs = append(inv.Devices[i].ForeignPIDs, procs...)
+					attached = true
+					break
+				}
+			}
+		}
+		if !attached {
+			host = append(host, procs...)
+		}
+	}
+	return host
+}
+
 // splitProbeSections carves marker-delimited raw output into a map of
 // section body by marker. Unknown / absent markers yield empty bodies.
 func splitProbeSections(out string) map[string]string {
-	sections := map[string]string{secCUDA: "", secROCM: "", secSysctl: ""}
+	sections := map[string]string{
+		secCUDA:     "",
+		secCUDAApps: "",
+		secROCM:     "",
+		secRocmPIDs: "",
+		secSysctl:   "",
+	}
 	current := ""
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
 		switch line {
-		case secCUDA, secROCM, secSysctl:
+		case secCUDA, secCUDAApps, secROCM, secRocmPIDs, secSysctl:
 			current = line
 			continue
 		}
