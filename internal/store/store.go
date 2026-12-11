@@ -43,15 +43,17 @@ type Device struct {
 	Fenced                                 bool
 	State                                  string // ok|unknown|error
 	LastSeenPidSummary                     string
+	ForeignOccupied                        bool // probe saw foreign compute on this device
 }
 
 type Requirements struct {
-	GPUs       int
-	VRAMEachMB int64
-	MemMB      int64
-	CPUs       int
-	Tags       []string
-	HostPin    string // "" = any host
+	GPUs         int
+	VRAMEachMB   int64
+	MemMB        int64
+	CPUs         int
+	Tags         []string
+	HostPin      string // "" = any host
+	AllowForeign bool   `json:"allow_foreign,omitempty"` // opt in to devices with foreign occupancy (wire name per docs/data-model.md migration-002 note)
 }
 
 type Job struct {
@@ -113,6 +115,8 @@ type Store interface {
 	UpsertDevice(d Device) (int64, error)
 	ListDevices() ([]Device, error)
 	SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary string, ts int64) error
+	MarkDeviceForeign(extID string, occupied bool, pidSummary string, ts int64) error
+	UpdateDeviceConfig(extID string, maxConcurrent int, tags []string) error
 	CreateJob(j Job) (int64, error) // idempotency_key hit returns existing id
 	GetJob(id int64) (*Job, error)
 	ListJobs(state, queue string) ([]Job, error) // "" = wildcard
@@ -128,6 +132,7 @@ type Store interface {
 	SetFence(f Fence) (int64, error)
 	ClearFence(id int64, ts int64) error
 	ActiveFences() ([]Fence, error)
+	ExpireFences(now int64) ([]int64, error) // active AND until < now -> cleared (+fence_cleared event), returns ids
 	AddEvent(e Event) error
 	EventsFor(entityType string, entityID int64) ([]Event, error)
 	AddDurationSample(sig string, durS int64, jobID int64, ts int64) error

@@ -69,7 +69,7 @@ func (s *Scheduler) cancelEvent(now, jobID int64, actor, fromState string, extra
 	for k, v := range extra {
 		detail[k] = v
 	}
-	_ = s.st.AddEvent(store.Event{
+	s.logEvent(store.Event{
 		Ts: now, Actor: actor, Type: "job_canceled",
 		EntityType: "job", EntityID: jobID, Detail: detail,
 	})

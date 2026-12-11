@@ -56,8 +56,8 @@ type Scheduler struct {
 
 	// why records the last admission-refusal reason per job from the
 	// stable set ("no_fit", "fenced", "not_before", "depends_on",
-	// "blocked_by_lease"); whyDetail the concrete store-derived detail
-	// (02-gates-eta owns that surface).
+	// "blocked_by_lease", "foreign_work"); whyDetail the concrete
+	// store-derived detail (02-gates-eta owns that surface).
 	why       map[int64]string
 	whyDetail map[int64]string
 
@@ -106,6 +106,15 @@ func logPathFor(jobID int64) string {
 	return path.Join("~", ".gpu-jobd", "logs", fmt.Sprintf("%d.log", jobID))
 }
 
+// logEvent appends an audit event and makes emission failures VISIBLE on
+// stderr instead of swallowing them: a silently dropped audit row (e.g. a
+// future event-type CHECK drift) must never vanish unnoticed (audit fix #1).
+func (s *Scheduler) logEvent(e store.Event) {
+	if err := s.st.AddEvent(e); err != nil {
+		fmt.Fprintf(os.Stderr, "jobd: AddEvent: %v\n", err)
+	}
+}
+
 // RegisterHost upserts the host row, probes it once via the transport,
 // upserts one gpu device per DeviceReport plus a cpu_pool device, and marks
 // the host up.
@@ -124,17 +133,31 @@ func (s *Scheduler) RegisterHost(h store.Host) error {
 	for _, r := range inv.Devices {
 		vramTotal := r.VRAMTotalMB
 		vramFree := r.VRAMFreeMB
+		foreign := r.ForeignPIDs
+		foreignOcc := len(foreign) > 0
+		pidSummary := foreignPidSummary(foreign)
 		if _, err := s.st.UpsertDevice(store.Device{
-			HostID:      id,
-			DeviceKey:   r.Key,
-			Kind:        "gpu",
-			Model:       r.Model,
-			Runtime:     r.Runtime,
-			VRAMTotalMB: vramTotal,
-			VRAMFreeMB:  vramFree,
-			State:       "ok",
+			HostID:             id,
+			DeviceKey:          r.Key,
+			Kind:               "gpu",
+			Model:              r.Model,
+			Runtime:            r.Runtime,
+			VRAMTotalMB:        vramTotal,
+			VRAMFreeMB:         vramFree,
+			State:              "ok",
+			LastSeenPidSummary: pidSummary,
+			ForeignOccupied:    foreignOcc,
 		}); err != nil {
 			return fmt.Errorf("scheduler: RegisterHost(%s): device %s: %w", h.Name, r.Key, err)
+		}
+		// Persist the fresh occupancy verdict explicitly: UpsertDevice
+		// never writes NULLs over config, but the probe result is the
+		// authority on foreign_occupied for this device (audit fix #4).
+		if foreign != nil {
+			if err := s.st.MarkDeviceForeign(qualifiedExtID(h.Name, r.Key),
+				foreignOcc, pidSummary, now); err != nil {
+				return fmt.Errorf("scheduler: RegisterHost(%s): foreign %s: %w", h.Name, r.Key, err)
+			}
 		}
 	}
 	cpuCores := int64(inv.CPUCores)
@@ -149,7 +172,54 @@ func (s *Scheduler) RegisterHost(h store.Host) error {
 	}); err != nil {
 		return fmt.Errorf("scheduler: RegisterHost(%s): cpu_pool: %w", h.Name, err)
 	}
-	return s.st.SetHostState(h.Name, "up", now)
+	if err := s.st.SetHostState(h.Name, "up", now); err != nil {
+		return err
+	}
+	// probe_result audit (brief C finding #2): one event per successful
+	// probe on the host entity, carrying the inventory size and how many
+	// foreign compute processes the probe saw (per-device + host-wide
+	// unattributed).
+	foreignCount := len(inv.HostForeign)
+	for _, r := range inv.Devices {
+		foreignCount += len(r.ForeignPIDs)
+	}
+	hostRow, err := s.st.GetHost(h.Name)
+	if err != nil || hostRow == nil {
+		return fmt.Errorf("scheduler: RegisterHost(%s): host read-back: %w", h.Name, err)
+	}
+	s.logEvent(store.Event{
+		Ts: now, Actor: "scheduler", Type: "probe_result",
+		EntityType: "host", EntityID: hostRow.ID,
+		Detail: map[string]any{
+			"devices": len(inv.Devices),
+			"foreign": foreignCount,
+		},
+	})
+	return nil
+}
+
+// qualifiedExtID composes the store's device ext_id ("host:key") from the
+// host name and the probe-reported device key.
+func qualifiedExtID(hostName, key string) string {
+	return hostName + ":" + key
+}
+
+// foreignPidSummary renders foreign processes as the compact one-line
+// summary the store keeps per device, e.g.
+//
+//	"pid 4123 test-kvq-fidelity 28100MB"
+//
+// Multiple processes join with "; ". VRAM is omitted when unknown (0).
+func foreignPidSummary(procs []transport.ForeignProcess) string {
+	parts := make([]string, 0, len(procs))
+	for _, p := range procs {
+		if p.VRAMMB > 0 {
+			parts = append(parts, fmt.Sprintf("pid %d %s %dMB", p.PID, p.Name, p.VRAMMB))
+		} else {
+			parts = append(parts, fmt.Sprintf("pid %d %s", p.PID, p.Name))
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // fleet is the point-in-time placement view: devices grouped by host with
@@ -157,17 +227,21 @@ func (s *Scheduler) RegisterHost(h store.Host) error {
 type fleet struct {
 	hosts  []store.Host
 	byHost map[int64][]store.Device // host id -> gpu devices (store order)
-	fenced map[string]bool          // ext_id -> fenced
-	jobUse map[string]int           // ext_id -> admitted+running job count
-	lease  map[string]bool          // ext_id -> under an active held lease
+	fenced map[string]bool          // ext_id -> fenced (unexpired fence or flag)
+	// foreign maps ext_id -> probe-reported foreign pid summary for
+	// devices currently occupied by compute the broker does not manage.
+	foreign map[string]string
+	jobUse  map[string]int  // ext_id -> admitted+running job count
+	lease   map[string]bool // ext_id -> under an active held lease
 }
 
-func (s *Scheduler) loadFleet() (*fleet, error) {
+func (s *Scheduler) loadFleet(now int64) (*fleet, error) {
 	f := &fleet{
-		byHost: make(map[int64][]store.Device),
-		fenced: make(map[string]bool),
-		jobUse: make(map[string]int),
-		lease:  make(map[string]bool),
+		byHost:  make(map[int64][]store.Device),
+		fenced:  make(map[string]bool),
+		foreign: make(map[string]string),
+		jobUse:  make(map[string]int),
+		lease:   make(map[string]bool),
 	}
 	hosts, err := s.st.ListHosts()
 	if err != nil {
@@ -191,12 +265,21 @@ func (s *Scheduler) loadFleet() (*fleet, error) {
 		if d.Fenced {
 			f.fenced[d.ExtID] = true
 		}
+		if d.ForeignOccupied {
+			f.foreign[d.ExtID] = d.LastSeenPidSummary
+		}
 	}
 	fences, err := s.st.ActiveFences()
 	if err != nil {
 		return nil, fmt.Errorf("scheduler: ActiveFences: %w", err)
 	}
 	for _, fence := range fences {
+		// Belt-and-braces until check (audit fix #3): a timed fence whose
+		// until is in the past no longer blocks even if the ExpireFences
+		// sweep has not ticked yet this cycle.
+		if fence.Until != nil && *fence.Until < now {
+			continue
+		}
 		for _, ext := range fence.DeviceIDs {
 			f.fenced[ext] = true
 		}
@@ -225,13 +308,21 @@ func (s *Scheduler) loadFleet() (*fleet, error) {
 	return f, nil
 }
 
-// placeable reports whether device d can take another job right now.
-func (f *fleet) placeable(d store.Device) bool {
+// placeable reports whether device d can take another job right now for
+// job j: not fenced, not leased, below max_concurrent, and (unless the job
+// opts in via Requirements.AllowForeign) not occupied by foreign compute
+// processes seen by the latest probe.
+func (f *fleet) placeable(d store.Device, j *store.Job) bool {
 	if f.fenced[d.ExtID] {
 		return false
 	}
 	if f.lease[d.ExtID] {
 		return false
+	}
+	if !j.Req.AllowForeign {
+		if _, occ := f.foreign[d.ExtID]; occ {
+			return false
+		}
 	}
 	return f.jobUse[d.ExtID] < d.MaxConcurrent
 }
@@ -260,8 +351,12 @@ type fitOutcome struct {
 	devices   []string
 	placeable bool
 	// diagnostics for reason classification:
-	sawFenced bool // viable-by-VRAM device exists but is fenced
-	sawLeased bool // viable-by-VRAM device exists but is leased/at max_concurrent
+	sawFenced  bool // viable-by-VRAM device exists but is fenced
+	sawLeased  bool // viable-by-VRAM device exists but is leased/at max_concurrent
+	sawForeign bool // viable-by-VRAM device exists but has foreign occupancy
+	// foreignDetail carries the pid summary of the first foreign-blocked
+	// candidate so the refusal detail renders real probe data.
+	foreignDetail string
 }
 
 // fit searches the fleet for gpus free devices satisfying the job. A nil
@@ -299,9 +394,19 @@ func (f *fleet) fit(j *store.Job) fitOutcome {
 				continue
 			}
 			// Viable by VRAM: classify why it is not placeable.
+			foreignSum, isForeign := f.foreign[d.ExtID]
 			switch {
 			case f.fenced[d.ExtID]:
 				out.sawFenced = true
+			case isForeign && !j.Req.AllowForeign:
+				out.sawForeign = true
+				if out.foreignDetail == "" {
+					if foreignSum != "" {
+						out.foreignDetail = foreignSum
+					} else {
+						out.foreignDetail = d.ExtID
+					}
+				}
 			case f.lease[d.ExtID] || f.jobUse[d.ExtID] >= d.MaxConcurrent:
 				out.sawLeased = true
 			default:
@@ -334,7 +439,7 @@ func (s *Scheduler) estSeconds(j *store.Job) int64 {
 
 // recordDecision emits a store_decision event for job id with a reason.
 func (s *Scheduler) recordDecision(now int64, jobID int64, reason string) {
-	_ = s.st.AddEvent(store.Event{
+	s.logEvent(store.Event{
 		Ts:         now,
 		Actor:      "scheduler",
 		Type:       "store_decision",
@@ -353,7 +458,7 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := s.loadFleet()
+	f, err := s.loadFleet(now)
 	if err != nil {
 		return nil, err
 	}
@@ -410,6 +515,8 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 				switch {
 				case out.sawFenced:
 					reason = "fenced"
+				case out.sawForeign:
+					reason = "foreign_work"
 				case out.sawLeased:
 					reason = "blocked_by_lease"
 				}
@@ -420,8 +527,9 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 				s.refuse(now, j.ID, reason, detail)
 				// A fence is an administrative hold with no projected
 				// start; it holds the line but does not suppress
-				// backfill. Capacity/lease blockers do.
-				if blockerRemaining == nil && reason != "fenced" {
+				// backfill. Foreign occupancy is the same kind of
+				// open-ended external hold. Capacity/lease blockers do.
+				if blockerRemaining == nil && reason != "fenced" && reason != "foreign_work" {
 					rem := s.estSeconds(j)
 					blockerRemaining = &rem
 				}
@@ -507,7 +615,7 @@ func (s *Scheduler) admitJob(j *store.Job, out fitOutcome, now int64) error {
 	if err != nil {
 		return fmt.Errorf("scheduler: admit job %d: %w", j.ID, err)
 	}
-	_ = s.st.AddEvent(store.Event{
+	s.logEvent(store.Event{
 		Ts: now, Actor: "scheduler", Type: "job_admitted",
 		EntityType: "job", EntityID: j.ID,
 		Detail: map[string]any{"host_id": hostID, "devices": deviceIDs},
@@ -544,6 +652,13 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 		return fmt.Errorf("scheduler: lease expiry sweep: %w", err)
 	}
 
+	// Fence sweep: timed fences (until < now) auto-clear (with a
+	// fence_cleared audit event) next to the lease sweep, so ActiveFences
+	// stays truthful for admission and the api layer (audit fix #3).
+	if _, err := s.st.ExpireFences(now); err != nil {
+		return fmt.Errorf("scheduler: fence expiry sweep: %w", err)
+	}
+
 	// Launch admitted jobs: admitted -> running with pid + started_at.
 	pending, err := s.st.ListJobs("admitted", "")
 	if err != nil {
@@ -569,7 +684,7 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 		if err != nil {
 			return fmt.Errorf("scheduler: running transition job %d: %w", j.ID, err)
 		}
-		_ = s.st.AddEvent(store.Event{
+		s.logEvent(store.Event{
 			Ts: now, Actor: "scheduler", Type: "job_started",
 			EntityType: "job", EntityID: j.ID,
 			Detail: map[string]any{"pid": pid, "host": ref.Name},
@@ -588,7 +703,10 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 		}
 		ref, ok := refs[*j.HostID]
 		if !ok {
-			return fmt.Errorf("scheduler: poll job %d: host %d unknown", j.ID, *j.HostID)
+			// One dead host must not stall the fleet: log and advance the
+			// other jobs (audit fix #7).
+			fmt.Fprintf(os.Stderr, "jobd: poll job %d: host %d unknown\n", j.ID, *j.HostID)
+			continue
 		}
 		// Watchdog state machine first: it may settle the job (grace KILL)
 		// or mark it as under escalation so an observed death settles to
@@ -600,7 +718,10 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 		donePath := j.LogPath + ".done"
 		rt, err := s.tp.Poll(ctx, ref, *j.RemotePID, donePath)
 		if err != nil {
-			return fmt.Errorf("scheduler: poll job %d: %w", j.ID, err)
+			// A host that fails to answer this poll must not abort the
+			// tick: other jobs on other hosts still advance (audit fix #7).
+			fmt.Fprintf(os.Stderr, "jobd: poll job %d: %v\n", j.ID, err)
+			continue
 		}
 		switch rt.Status {
 		case "exited":
@@ -640,7 +761,7 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 			if to == "canceled" {
 				evtType = "job_canceled"
 			}
-			_ = s.st.AddEvent(store.Event{
+			s.logEvent(store.Event{
 				Ts: now, Actor: "scheduler", Type: evtType,
 				EntityType: "job", EntityID: j.ID,
 				Detail: map[string]any{"state": to, "exit_code": code},
@@ -668,7 +789,7 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 				reason = "canceled"
 				evtType = "job_canceled"
 			}
-			_ = s.st.AddEvent(store.Event{
+			s.logEvent(store.Event{
 				Ts: now, Actor: "scheduler", Type: evtType,
 				EntityType: "job", EntityID: j.ID,
 				Detail: map[string]any{"reason": reason},

@@ -109,6 +109,19 @@ func (s *Scheduler) fitRefusalDetail(f *fleet, j *store.Job, out fitOutcome, rea
 		}
 		return fmt.Sprintf("%s: no gpu has enough free vram (largest %s has %dMB)",
 			req, largestExt, largestFree)
+	case reason == "foreign_work":
+		// Real probe data: the pid summary the store kept for the blocked
+		// device (fit already recorded it on the outcome).
+		sum := out.foreignDetail
+		if sum == "" {
+			sum = bestDev.LastSeenPidSummary
+		}
+		if sum == "" {
+			return fmt.Sprintf("%s: only candidate %s (%dMB free) is occupied by foreign compute work",
+				req, bestExt, bestFree)
+		}
+		return fmt.Sprintf("%s: only candidate %s (%dMB free) is occupied by foreign compute work (foreign pids: %s)",
+			req, bestExt, bestFree, sum)
 	case viable < need:
 		return fmt.Sprintf("%s: only %d fitting gpu slot(s) found (best %s has %dMB free)",
 			req, viable, bestExt, bestFree)
@@ -199,7 +212,7 @@ func (s *Scheduler) preemptFrontLeases(f *fleet, j *store.Job, now int64) (bool,
 	}
 	for _, l := range blocking {
 		// Audit BEFORE revocation: preempt_requested first.
-		_ = s.st.AddEvent(store.Event{
+		s.logEvent(store.Event{
 			Ts:         now,
 			Actor:      "scheduler",
 			Type:       "preempt_requested",
@@ -215,7 +228,7 @@ func (s *Scheduler) preemptFrontLeases(f *fleet, j *store.Job, now int64) (bool,
 		if err := s.st.ReleaseLease(l.ID, "revoked", now); err != nil {
 			return false, fmt.Errorf("scheduler: revoke lease %d for job %d: %w", l.ID, j.ID, err)
 		}
-		_ = s.st.AddEvent(store.Event{
+		s.logEvent(store.Event{
 			Ts:         now,
 			Actor:      "scheduler",
 			Type:       "lease_revoked",
@@ -247,6 +260,12 @@ func (s *Scheduler) viableCandidate(f *fleet, j *store.Job, extID string) bool {
 		}
 		for _, d := range f.byHost[h.ID] {
 			if d.ExtID != extID || f.fenced[d.ExtID] {
+				continue
+			}
+			// A foreign-occupied device is not a plausible landing spot
+			// either (unless the job opts in): revoking the lease over it
+			// would not make the job schedulable.
+			if d.ForeignOccupied && !j.Req.AllowForeign {
 				continue
 			}
 			if d.VRAMFreeMB == nil || *d.VRAMFreeMB >= j.Req.VRAMEachMB {
@@ -348,8 +367,8 @@ func (s *Scheduler) Estimate(jobID int64) (Estimate, error) {
 
 // WhyNotScheduled returns the last recorded refusal reason for jobID: one
 // of the stable documented strings ("no_fit", "fenced", "not_before",
-// "depends_on", "blocked_by_lease"), or "" when the job has no recorded
-// refusal (admitted since, or never evaluated).
+// "depends_on", "blocked_by_lease", "foreign_work"), or "" when the job has
+// no recorded refusal (admitted since, or never evaluated).
 func (s *Scheduler) WhyNotScheduled(jobID int64) (string, error) {
 	return s.why[jobID], nil
 }

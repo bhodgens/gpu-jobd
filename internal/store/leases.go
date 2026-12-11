@@ -196,8 +196,35 @@ func (s *sqliteStore) SetFence(f Fence) (int64, error) {
 	return id, nil
 }
 
+// insertEventTx appends an audit event within an open transaction (the
+// store owns the event table; callers that already run in a tx use this
+// instead of AddEvent so the row commits atomically with its state change).
+func insertEventTx(tx *sql.Tx, ts int64, actor, typ, entityType string, entityID int64, detail map[string]any) error {
+	d, err := marshalJSONCol(detail)
+	if err != nil {
+		return err
+	}
+	if actor == "" {
+		actor = "store"
+	}
+	if _, err := tx.Exec(`INSERT INTO event (ts, actor, type, entity_type, entity_id, detail)
+		VALUES (?, ?, ?, ?, ?, ?)`, ts, actor, typ, entityType, entityID, d); err != nil {
+		return fmt.Errorf("store: event(%s): %w", typ, err)
+	}
+	return nil
+}
+
+// ClearFence lifts the fence with the given id and records a fence_cleared
+// audit event atomically (actor 'store' for the event row; the fence's own
+// actor is in the fence record).
 func (s *sqliteStore) ClearFence(id int64, ts int64) error {
-	res, err := s.db.Exec(`UPDATE fence SET state = 'cleared', cleared_at = ?
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: ClearFence(%d): begin: %w", id, err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`UPDATE fence SET state = 'cleared', cleared_at = ?
 		WHERE id = ? AND state = 'active'`, ts, id)
 	if err != nil {
 		return fmt.Errorf("store: ClearFence(%d): %w", id, err)
@@ -205,7 +232,69 @@ func (s *sqliteStore) ClearFence(id int64, ts int64) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("store: ClearFence(%d): fence not active", id)
 	}
+	if err := insertEventTx(tx, ts, "store", "fence_cleared", "fence", id,
+		map[string]any{"fence_id": id, "reason": "cleared"}); err != nil {
+		return fmt.Errorf("store: ClearFence(%d): event: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: ClearFence(%d): commit: %w", id, err)
+	}
 	return nil
+}
+
+// ExpireFences transitions every active timed fence whose until is
+// strictly in the past (until < now; until == now is NOT expired) to
+// 'cleared', stamping cleared_at = now and recording a fence_cleared
+// event (actor 'store', detail notes the auto-expiry). Fences with
+// until IS NULL are manual and never expire here. Returns the expired
+// fence ids. Called from the scheduler's PollOnce tick so ActiveFences
+// stays truthful without an interface signature change.
+func (s *sqliteStore) ExpireFences(now int64) ([]int64, error) {
+	rows, err := s.db.Query(`SELECT id FROM fence
+		WHERE state = 'active' AND until IS NOT NULL AND until < ?
+		ORDER BY id`, now)
+	if err != nil {
+		return nil, fmt.Errorf("store: ExpireFences: %w", err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: ExpireFences scan: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: ExpireFences rows: %w", err)
+	}
+	for _, id := range ids {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return nil, fmt.Errorf("store: ExpireFences(%d): begin: %w", id, err)
+		}
+		// Active-only CAS: a concurrent ClearFence wins and this sweep skips it.
+		res, err := tx.Exec(`UPDATE fence SET state = 'cleared', cleared_at = ?
+			WHERE id = ? AND state = 'active'`, now, id)
+		if err != nil {
+			tx.Rollback()
+			return nil, fmt.Errorf("store: ExpireFences(%d): %w", id, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			tx.Rollback()
+			continue
+		}
+		if err := insertEventTx(tx, now, "store", "fence_cleared", "fence", id,
+			map[string]any{"fence_id": id, "reason": "expired", "until_expired": true}); err != nil {
+			tx.Rollback()
+			return nil, fmt.Errorf("store: ExpireFences(%d): event: %w", id, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("store: ExpireFences(%d): commit: %w", id, err)
+		}
+	}
+	return ids, nil
 }
 
 func (s *sqliteStore) ActiveFences() ([]Fence, error) {

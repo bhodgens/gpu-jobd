@@ -13,9 +13,10 @@ package scheduler
 //     lastActivity = max(last_beat_at, started_at) breaching stall_after_s.
 //     A fresh Beat clears the breach and cancels the pending escalation.
 //
-// Event surface: the event-type CHECK list in migration 001 is frozen, so
-// every watchdog signal, escalation, and terminal transition is audited as
-// a store_decision event with detail
+// Event surface: the event-type CHECK list (rebuilt with the full emitted
+// set by migration 003) stays free of one-off watchdog types: every
+// watchdog signal, escalation, and terminal transition is audited as a
+// store_decision event with detail
 // {action: "watchdog", reason: "deadline"|"stalled", step: "term"|"kill"|"timed_out"}
 // rather than a new event type. Lease expiry is audited as
 // store_decision {action: "lease_expired"} on the lease entity.
@@ -59,7 +60,7 @@ func watchdogBreach(j *store.Job, now int64) string {
 
 // wdEvent emits the frozen-schema store_decision watchdog event for jobID.
 func (s *Scheduler) wdEvent(now, jobID int64, reason, step string) {
-	_ = s.st.AddEvent(store.Event{
+	s.logEvent(store.Event{
 		Ts:         now,
 		Actor:      "scheduler",
 		Type:       "store_decision",
@@ -179,7 +180,7 @@ func (s *Scheduler) leaseExpirySweep(now int64) error {
 		return err
 	}
 	for _, id := range ids {
-		_ = s.st.AddEvent(store.Event{
+		s.logEvent(store.Event{
 			Ts:         now,
 			Actor:      "scheduler",
 			Type:       "store_decision",

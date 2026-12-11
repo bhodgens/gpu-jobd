@@ -171,6 +171,38 @@ func (s *sqliteStore) CreateJob(j Job) (int64, error) {
 		endedAt = *j.EndedAt
 	}
 
+	// Priority sets the INITIAL position only (docs/data-model.md:
+	// "Priorities set initial position; they never reorder a live
+	// queue"). queued_at is the FIFO key, so at submit time:
+	//   high   -> one slot ahead of the frontmost existing normal job
+	//   low    -> one slot behind the rearmost existing normal job
+	//   normal -> the caller-provided queued_at, untouched.
+	// With no normal jobs queued in the queue the caller's queued_at
+	// stands. Best-effort: the bound read and insert are not serialized
+	// against a concurrent submit (single-writer sqlite keeps this safe
+	// in practice for v1).
+	if j.Priority == "high" || j.Priority == "low" {
+		queuedAt := j.QueuedAt
+		var bound sql.NullInt64
+		col := "MAX"
+		if j.Priority == "high" {
+			col = "MIN"
+		}
+		if err := s.db.QueryRow(`SELECT `+col+`(queued_at) FROM job
+			WHERE queue = ? AND state = 'queued' AND priority = 'normal'`,
+			queue).Scan(&bound); err != nil {
+			return 0, fmt.Errorf("store: CreateJob: priority bound: %w", err)
+		}
+		if bound.Valid {
+			if j.Priority == "high" {
+				queuedAt = bound.Int64 - 1
+			} else {
+				queuedAt = bound.Int64 + 1
+			}
+		}
+		j.QueuedAt = queuedAt
+	}
+
 	res, err := s.db.Exec(`INSERT INTO job
 		(idempotency_key, queue, requirements, command, is_shell, submitter,
 		 priority, est_duration_s, signature, not_before, depends_on,

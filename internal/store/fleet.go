@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -180,15 +181,41 @@ func (s *sqliteStore) UpsertDevice(d Device) (int64, error) {
 		maxConc = 1
 	}
 
-	// Try UPDATE first (upsert on UNIQUE(host_id, device_key)).
+	// Try UPDATE first (upsert on UNIQUE(host_id, device_key)). Operator
+	// config is preserved when the incoming probe omits it: MaxConcurrent
+	// <= 0 keeps the stored value, nil Tags keeps the stored tags, and the
+	// fenced flag is never touched here (it is fence-table state). The
+	// foreign-occupancy verdict is preserved when the incoming device
+	// carries none (probe data unknown != probe saw nothing); explicit
+	// updates/clears ride MarkDeviceForeign.
+	var storedMaxConc int
+	var storedTags, storedPid string
+	var storedForeign int
+	_ = s.db.QueryRow(`SELECT max_concurrent, tags, last_seen_pid_summary,
+			foreign_occupied FROM device
+		WHERE host_id = ? AND device_key = ?`, d.HostID, d.DeviceKey).
+		Scan(&storedMaxConc, &storedTags, &storedPid, &storedForeign)
+	if d.MaxConcurrent <= 0 && storedMaxConc > 0 {
+		maxConc = storedMaxConc
+	}
+	if d.Tags == nil && storedTags != "" {
+		tags = storedTags
+	}
+	occupied := boolInt(d.ForeignOccupied)
+	pidSummary := d.LastSeenPidSummary
+	if !d.ForeignOccupied && d.LastSeenPidSummary == "" {
+		occupied = storedForeign
+		pidSummary = storedPid
+	}
+
 	res, err := s.db.Exec(`UPDATE device SET
 			kind = ?, model = ?, runtime = ?, vram_total_mb = ?, vram_free_mb = ?,
 			cpu_cores = ?, mem_total_mb = ?, tags = ?, max_concurrent = ?, state = ?,
-			last_seen_pid_summary = ?
+			last_seen_pid_summary = ?, foreign_occupied = ?
 		WHERE host_id = ? AND device_key = ?`,
 		kind, d.Model, runtime, d.VRAMTotalMB, d.VRAMFreeMB,
 		d.CPUCores, d.MemTotalMB, tags, maxConc, state,
-		d.LastSeenPidSummary, d.HostID, d.DeviceKey)
+		pidSummary, occupied, d.HostID, d.DeviceKey)
 	if err != nil {
 		return 0, fmt.Errorf("store: UpsertDevice(%s:%s): %w", hostRef, d.DeviceKey, err)
 	}
@@ -196,11 +223,11 @@ func (s *sqliteStore) UpsertDevice(d Device) (int64, error) {
 		if _, err := s.db.Exec(`INSERT INTO device
 				(host_id, device_key, host_ref, kind, model, runtime, vram_total_mb,
 				 vram_free_mb, cpu_cores, mem_total_mb, tags, max_concurrent, state,
-				 last_seen_pid_summary)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				 last_seen_pid_summary, foreign_occupied)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			d.HostID, d.DeviceKey, hostRef, kind, d.Model, runtime, d.VRAMTotalMB,
 			d.VRAMFreeMB, d.CPUCores, d.MemTotalMB, tags, maxConc, state,
-			d.LastSeenPidSummary,
+			d.LastSeenPidSummary, boolInt(d.ForeignOccupied),
 		); err != nil {
 			return 0, fmt.Errorf("store: UpsertDevice(%s:%s): %w", hostRef, d.DeviceKey, err)
 		}
@@ -216,12 +243,15 @@ func (s *sqliteStore) UpsertDevice(d Device) (int64, error) {
 func scanDevice(row rowScanner) (*Device, error) {
 	var d Device
 	var tags string
+	var fenced, foreignOcc int
 	var vramTotal, vramFree, cpuCores, memTotal sql.NullInt64
 	if err := row.Scan(&d.ID, &d.HostID, &d.DeviceKey, &d.ExtID, &d.Kind, &d.Model,
 		&d.Runtime, &vramTotal, &vramFree, &cpuCores, &memTotal, &tags,
-		&d.MaxConcurrent, &d.Fenced, &d.State, &d.LastSeenPidSummary); err != nil {
+		&d.MaxConcurrent, &fenced, &d.State, &d.LastSeenPidSummary, &foreignOcc); err != nil {
 		return nil, err
 	}
+	d.Fenced = fenced != 0
+	d.ForeignOccupied = foreignOcc != 0
 	if vramTotal.Valid {
 		v := vramTotal.Int64
 		d.VRAMTotalMB = &v
@@ -244,7 +274,7 @@ func scanDevice(row rowScanner) (*Device, error) {
 
 const deviceCols = `id, host_id, device_key, ext_id, kind, model, runtime,
 	vram_total_mb, vram_free_mb, cpu_cores, mem_total_mb, tags,
-	max_concurrent, fenced, state, last_seen_pid_summary`
+	max_concurrent, fenced, state, last_seen_pid_summary, foreign_occupied`
 
 func (s *sqliteStore) ListDevices() ([]Device, error) {
 	rows, err := s.db.Query(`SELECT ` + deviceCols + ` FROM device ORDER BY id`)
@@ -277,5 +307,67 @@ func (s *sqliteStore) SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary
 	// ts marks the probe time on the owning host as well.
 	_, _ = s.db.Exec(`UPDATE host SET last_probe_at = ?
 		WHERE id = (SELECT host_id FROM device WHERE ext_id = ?)`, ts, extID)
+	return nil
+}
+
+// MarkDeviceForeign records the probe's foreign-occupancy verdict for a
+// device: occupied=true when the probe saw compute processes the broker
+// does not manage, with a compact pid summary (e.g. "pid 4123
+// test-kvq-fidelity 28100MB") stored as the device's last_seen_pid_summary
+// so refusal details can render real data. Unknown id -> error.
+func (s *sqliteStore) MarkDeviceForeign(extID string, occupied bool, pidSummary string, ts int64) error {
+	res, err := s.db.Exec(`UPDATE device SET
+			foreign_occupied = ?, last_seen_pid_summary = ?
+		WHERE ext_id = ?`,
+		boolInt(occupied), pidSummary, extID)
+	if err != nil {
+		return fmt.Errorf("store: MarkDeviceForeign(%q): %w", extID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("store: MarkDeviceForeign(%q): no such device", extID)
+	}
+	_, _ = s.db.Exec(`UPDATE host SET last_probe_at = ?
+		WHERE id = (SELECT host_id FROM device WHERE ext_id = ?)`, ts, extID)
+	return nil
+}
+
+// UpdateDeviceConfig sets operator-owned device config (the values a
+// re-probe must not clobber). maxConcurrent <= 0 leaves the stored value
+// alone; nil tags leaves the stored tags alone; tags non-nil-but-empty
+// clears them. Unknown extID -> error.
+//
+// Pinned signature for the api layer: UpdateDeviceConfig(extID string,
+// maxConcurrent int, tags []string) error.
+func (s *sqliteStore) UpdateDeviceConfig(extID string, maxConcurrent int, tags []string) error {
+	var sets []string
+	var args []any
+	if maxConcurrent > 0 {
+		sets = append(sets, `max_concurrent = ?`)
+		args = append(args, maxConcurrent)
+	}
+	if tags != nil {
+		tagsJSON, err := marshalJSONCol(tags)
+		if err != nil {
+			return fmt.Errorf("store: UpdateDeviceConfig(%q): tags: %w", extID, err)
+		}
+		sets = append(sets, `tags = ?`)
+		args = append(args, tagsJSON)
+	}
+	if len(sets) == 0 {
+		// Nothing to change, but the device must still exist.
+		var exists int
+		if err := s.db.QueryRow(`SELECT 1 FROM device WHERE ext_id = ?`, extID).Scan(&exists); err != nil {
+			return fmt.Errorf("store: UpdateDeviceConfig(%q): no such device", extID)
+		}
+		return nil
+	}
+	args = append(args, extID)
+	res, err := s.db.Exec(`UPDATE device SET `+strings.Join(sets, `, `)+` WHERE ext_id = ?`, args...)
+	if err != nil {
+		return fmt.Errorf("store: UpdateDeviceConfig(%q): %w", extID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("store: UpdateDeviceConfig(%q): no such device", extID)
+	}
 	return nil
 }
