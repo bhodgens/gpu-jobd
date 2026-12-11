@@ -262,15 +262,14 @@ func (s *SSH) Signal(ctx context.Context, h HostRef, pid int, sig string) error 
 	if !ok {
 		return fmt.Errorf("transport: unsupported signal %q", sig)
 	}
-	// Kill the whole job tree, not just the bash -c wrapper: group kill
-	// (works when Launch ran under setsid, pid is group leader), then the
-	// pid itself, then direct children (macOS nohup fallback, where no
-	// setsid made the wrapper a group leader). Live leak observed:
-	// wrapper-only TERM orphaned its `sleep` child. `|| true` keeps the
-	// command exit clean when a target is already gone.
+	// Kill the whole job tree. Resolve the wrapper's REAL process group
+	// (macOS nohup fallback: wrapper pgid != pid, and `kill -N <pid>`
+	// reports "No such process"), signal the group, then children
+	// directly as a backstop. Live leak observed twice: wrapper-only TERM
+	// orphaned sleep/worker children. `; true` keeps exit status clean.
 	_, err := s.run(ctx, h, fmt.Sprintf(
-		"kill -%d -%d 2>/dev/null || kill -%d %d 2>/dev/null; pkill -%d -P %d 2>/dev/null; true",
-		num, pid, num, pid, num, pid))
+		"P=$(ps -o pgid= -p %d 2>/dev/null | tr -d ' '); kill -%d -- -$P 2>/dev/null; kill -%d %d 2>/dev/null; pkill -%d -P %d 2>/dev/null; true",
+		pid, num, num, pid, num, pid))
 	return err
 }
 
