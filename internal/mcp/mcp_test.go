@@ -208,8 +208,8 @@ func TestToolsList(t *testing.T) {
 	}
 	m := resp.Result.(map[string]any)
 	tools, _ := m["tools"].([]any)
-	if len(tools) != 16 {
-		t.Fatalf("want 16 tools, got %d", len(tools))
+	if len(tools) != 18 {
+		t.Fatalf("want 18 tools, got %d", len(tools))
 	}
 	names := map[string]bool{}
 	for _, tl := range tools {
@@ -229,14 +229,15 @@ func TestToolsList(t *testing.T) {
 		"job_cancel", "job_move", "job_logs", "job_why_not_scheduled",
 		"hosts", "devices", "lease_acquire", "lease_release",
 		"lease_renew", "fence_set", "fence_clear", "events",
+		"job_beat", "device_config",
 	}
 	for _, w := range want {
 		if !names[w] {
 			t.Errorf("tools/list missing %q", w)
 		}
 	}
-	if len(names) != 16 {
-		t.Errorf("want 16 distinct tool names, got %d", len(names))
+	if len(names) != 18 {
+		t.Errorf("want 18 distinct tool names, got %d", len(names))
 	}
 }
 
@@ -687,8 +688,8 @@ func TestRunStdioEnvEndToEnd(t *testing.T) {
 		t.Fatalf("bad response: %s (%v)", line, err)
 	}
 	m := resp.Result.(map[string]any)
-	if tools, ok := m["tools"].([]any); !ok || len(tools) != 16 {
-		t.Fatalf("want 16 tools from RunStdio, got %v", m)
+	if tools, ok := m["tools"].([]any); !ok || len(tools) != 18 {
+		t.Fatalf("want 18 tools from RunStdio, got %v", m)
 	}
 
 	stdinW.Close()

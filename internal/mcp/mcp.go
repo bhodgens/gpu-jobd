@@ -1,5 +1,5 @@
 // Package mcp implements the MCP stdio front-end: a JSON-RPC 2.0 server
-// over newline-delimited JSON on stdin/stdout, exposing the 16 C5 tools
+// over newline-delimited JSON on stdin/stdout, exposing the 18 C5 tools
 // as thin proxies over the broker HTTP API (docs/api.md). It has no
 // store/scheduler imports - HTTP client only.
 package mcp
@@ -406,6 +406,8 @@ var allTools = []tool{
 			"host_pin":         str(),
 			"command":          arr(),
 			"est_duration_s":   num(),
+			"deadline_s":       num(),
+			"stall_after_s":    num(),
 			"not_before":       num(),
 			"depends_on":       num(),
 			"may_preempt_tags": arr(),
@@ -475,6 +477,19 @@ var allTools = []tool{
 		},
 	},
 	{
+		name:        "job_beat",
+		description: "Record a progress heartbeat for a running job (watchdog stall input).",
+		inputSchema: schema(map[string]map[string]any{"id": num(), "actor": str()}, "id"),
+		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {
+			id, err := argID(args)
+			if err != nil {
+				return nil, err
+			}
+			return s.do(ctx, http.MethodPost, fmt.Sprintf("/v1/jobs/%d/beat", id), nil,
+				map[string]any{"actor": argStringOpt(args, "actor")})
+		},
+	},
+	{
 		name:        "job_move",
 		description: "Manually move a queued job to a queue position.",
 		inputSchema: schema(map[string]map[string]any{"id": num(), "position": num(), "actor": str()}, "id", "position"),
@@ -535,6 +550,39 @@ var allTools = []tool{
 		inputSchema: schema(map[string]map[string]any{}),
 		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {
 			return s.do(ctx, http.MethodGet, "/v1/devices", nil, nil)
+		},
+	},
+	{
+		name:        "device_config",
+		description: "Update operator device config (max_concurrent, tags) by ext_id.",
+		inputSchema: schema(map[string]map[string]any{
+			"ext_id":         str(),
+			"max_concurrent": num(),
+			"tags":           arr(),
+			"actor":          str(),
+		}, "ext_id"),
+		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {
+			extID, err := argString(args, "ext_id")
+			if err != nil {
+				return nil, err
+			}
+			body := map[string]any{}
+			if mc, err := argNumberOpt(args, "max_concurrent"); err != nil {
+				return nil, err
+			} else if mc != nil {
+				body["max_concurrent"] = int64(*mc)
+			}
+			if _, has := args["tags"]; has {
+				tags, err := argSlice(args, "tags")
+				if err != nil {
+					return nil, err
+				}
+				body["tags"] = tags
+			}
+			if actor := argStringOpt(args, "actor"); actor != "" {
+				body["actor"] = actor
+			}
+			return s.do(ctx, http.MethodPost, "/v1/devices/"+url.PathEscape(extID)+"/config", nil, body)
 		},
 	},
 	{

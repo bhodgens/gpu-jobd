@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"gpu-jobd/internal/scheduler"
@@ -61,6 +62,8 @@ type SubmitRequest struct {
 	HostPin        string             `json:"host_pin,omitempty"`
 	Command        []string           `json:"command"`
 	EstDurationS   *int64             `json:"est_duration_s,omitempty"`
+	DeadlineS      *int64             `json:"deadline_s,omitempty"`
+	StallAfterS    *int64             `json:"stall_after_s,omitempty"`
 	NotBefore      *int64             `json:"not_before,omitempty"`
 	DependsOn      *int64             `json:"depends_on,omitempty"`
 	MayPreemptTags []string           `json:"may_preempt_tags,omitempty"`
@@ -97,20 +100,22 @@ func (v JobView) MarshalJSON() ([]byte, error) {
 	}
 	delete(m, "requirements_raw")
 	type reqShape struct {
-		GPUs       int      `json:"gpus"`
-		VRAMEachMB int64    `json:"vram_each_mb"`
-		MemMB      int64    `json:"mem_mb"`
-		CPUs       int      `json:"cpus"`
-		Tags       []string `json:"tags"`
-		HostPin    string   `json:"host_pin"`
+		GPUs         int      `json:"gpus"`
+		VRAMEachMB   int64    `json:"vram_each_mb"`
+		MemMB        int64    `json:"mem_mb"`
+		CPUs         int      `json:"cpus"`
+		Tags         []string `json:"tags"`
+		HostPin      string   `json:"host_pin"`
+		AllowForeign bool     `json:"allow_foreign"`
 	}
 	m["requirements"] = reqShape{
-		GPUs:       v.Req.GPUs,
-		VRAMEachMB: v.Req.VRAMEachMB,
-		MemMB:      v.Req.MemMB,
-		CPUs:       v.Req.CPUs,
-		Tags:       v.Req.Tags,
-		HostPin:    v.Req.HostPin,
+		GPUs:         v.Req.GPUs,
+		VRAMEachMB:   v.Req.VRAMEachMB,
+		MemMB:        v.Req.MemMB,
+		CPUs:         v.Req.CPUs,
+		Tags:         v.Req.Tags,
+		HostPin:      v.Req.HostPin,
+		AllowForeign: v.Req.AllowForeign,
 	}
 	setInt := func(key string, p *int64) {
 		if p != nil {
@@ -123,6 +128,8 @@ func (v JobView) MarshalJSON() ([]byte, error) {
 	setInt("not_before", v.NotBefore)
 	setInt("depends_on", v.DependsOn)
 	setInt("deadline_s", v.DeadlineS)
+	setInt("stall_after_s", v.StallAfterS)
+	setInt("last_beat_at", v.LastBeatAt)
 	setInt("started_at", v.StartedAt)
 	setInt("ended_at", v.EndedAt)
 	if v.HostID != nil {
@@ -175,6 +182,8 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 		Req:            req.Requirements,
 		Command:        req.Command,
 		EstDurationS:   req.EstDurationS,
+		DeadlineS:      req.DeadlineS,
+		StallAfterS:    req.StallAfterS,
 		NotBefore:      req.NotBefore,
 		DependsOn:      req.DependsOn,
 		MayPreemptTags: req.MayPreemptTags,
@@ -396,22 +405,84 @@ func (s *Service) Devices() ([]store.Device, error) {
 	return devices, nil
 }
 
+// Beat records a progress heartbeat for jobID on behalf of actor (watchdog
+// stall input). Unknown job -> not-found error (404-mapped by the HTTP
+// layer); the beat is audited as a store_decision event.
+func (s *Service) Beat(id int64, actor string) error {
+	if actor == "" {
+		actor = "api"
+	}
+	now := time.Now().UTC().Unix()
+	if err := s.Sched.Beat(id, now); err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			return fmt.Errorf("api: Beat(%d): job not found", id)
+		}
+		return fmt.Errorf("api: Beat(%d): %w", id, err)
+	}
+	_ = s.St.AddEvent(store.Event{
+		Ts: now, Actor: actor, Type: "store_decision",
+		EntityType: "job", EntityID: id,
+		Detail: map[string]any{"action": "beat", "ts": now},
+	})
+	return nil
+}
+
+// DeviceConfig updates operator-owned device configuration (max_concurrent
+// and tags) for the device with the given external id. maxConcurrent <= 0
+// and nil tags leave the stored values untouched. Unknown ext id -> an
+// error carrying "not found" (404-mapped by the HTTP layer).
+func (s *Service) DeviceConfig(extID string, maxConcurrent int, tags []string, actor string) error {
+	if actor == "" {
+		actor = "api"
+	}
+	if err := s.St.UpdateDeviceConfig(extID, maxConcurrent, tags); err != nil {
+		if strings.Contains(err.Error(), "no such device") {
+			return fmt.Errorf("api: DeviceConfig(%q): device not found", extID)
+		}
+		return fmt.Errorf("api: DeviceConfig(%q): %w", extID, err)
+	}
+	detail := map[string]any{"action": "device_config", "ext_id": extID}
+	if maxConcurrent > 0 {
+		detail["max_concurrent"] = maxConcurrent
+	}
+	if tags != nil {
+		detail["tags"] = tags
+	}
+	_ = s.St.AddEvent(store.Event{
+		Ts: time.Now().UTC().Unix(), Actor: actor, Type: "store_decision",
+		EntityType: "device", EntityID: 0, Detail: detail,
+	})
+	return nil
+}
+
 // ---------------------------------------------------------------- leases
 
-// AcquireLease creates a held lease and returns its id.
-func (s *Service) AcquireLease(holder string, deviceIDs, tags []string) (int64, error) {
+// AcquireLease creates a held lease and returns its id. expiresInSeconds
+// (optional) stamps a TTL on the lease via SetLeaseExpiry; nil = no TTL.
+func (s *Service) AcquireLease(holder string, deviceIDs, tags []string, expiresInSeconds *int64) (int64, error) {
 	if holder == "" {
 		return 0, fmt.Errorf("api: AcquireLease: holder required")
+	}
+	now := time.Now().UTC().Unix()
+	var expiresAt *int64
+	if expiresInSeconds != nil && *expiresInSeconds > 0 {
+		e := now + *expiresInSeconds
+		expiresAt = &e
 	}
 	id, err := s.St.CreateLease(store.Lease{
 		Holder:     holder,
 		DeviceIDs:  deviceIDs,
 		Tags:       tags,
-		AcquiredAt: time.Now().UTC().Unix(),
+		AcquiredAt: now,
 		State:      "held",
 	})
 	if err != nil {
 		return 0, fmt.Errorf("api: AcquireLease: %w", err)
+	}
+	if expiresAt != nil {
+		if err := s.St.SetLeaseExpiry(id, *expiresAt); err != nil {
+			return 0, fmt.Errorf("api: AcquireLease(%d): expiry: %w", id, err)
+		}
 	}
 	return id, nil
 }

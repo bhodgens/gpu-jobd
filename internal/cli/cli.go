@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"gpu-jobd/internal/api"
+	"gpu-jobd/internal/mcp"
 	"gpu-jobd/internal/scheduler"
 	"gpu-jobd/internal/store"
 	"gpu-jobd/internal/transport"
@@ -36,8 +38,8 @@ const (
 
 // verbs is the dispatch table; usage lists them in this order.
 var verbs = []string{
-	"submit", "status", "list", "estimate", "cancel", "move", "logs",
-	"hosts", "devices", "why", "lease", "fence", "serve", "mcp",
+	"submit", "status", "list", "estimate", "cancel", "beat", "move", "logs",
+	"hosts", "devices", "device", "why", "lease", "fence", "serve", "mcp",
 }
 
 // Main runs one CLI invocation and returns the process exit code. All
@@ -60,6 +62,8 @@ func Main(args []string) int {
 		return cmdEstimate(rest)
 	case "cancel":
 		return cmdCancel(rest)
+	case "beat":
+		return cmdBeat(rest)
 	case "move":
 		return cmdMove(rest)
 	case "logs":
@@ -68,6 +72,8 @@ func Main(args []string) int {
 		return cmdHosts(rest)
 	case "devices":
 		return cmdDevices(rest)
+	case "device":
+		return cmdDevice(rest)
 	case "why":
 		return cmdWhy(rest)
 	case "lease":
@@ -77,8 +83,16 @@ func Main(args []string) int {
 	case "serve":
 		return cmdServe(rest)
 	case "mcp":
-		fmt.Println("mcp not built in this leaf")
-		return exitUse
+		// Audit fix #14: `jobd mcp` serves the MCP stdio front-end from
+		// cli.Main too (same path cmd/jobd uses — no import cycle: mcp
+		// depends only on stdlib HTTP).
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		if err := mcp.RunStdio(ctx); err != nil {
+			fmt.Fprintf(os.Stdout, "jobd mcp: %v\n", err)
+			return exitUse
+		}
+		return exitOK
 	default:
 		fmt.Fprintf(os.Stdout, "jobd: unknown verb %q\n", verb)
 		usage()
@@ -349,6 +363,9 @@ func cmdSubmit(argv []string) int {
 	fs.StringVar(&rf.pin, "host-pin", "", "pin to one host name")
 	queue := fs.String("queue", "default", "queue name")
 	est := fs.String("est", "", "estimated duration (45m | 2700s | 2h)")
+	deadline := fs.String("deadline", "", "hard runtime limit (45m | 2700s | 2h); past it the watchdog TERM/KILLs the job")
+	stallAfter := fs.String("stall-after", "", "stall threshold (45m | 2700s | 2h); no beat within it -> watchdog TERM/KILL")
+	allowForeign := fs.Bool("allow-foreign", false, "admit on devices with foreign compute occupancy")
 	notBefore := fs.String("not-before", "", "start gate: HH:MM local next occurrence | RFC3339 | unix")
 	after := fs.String("after", "", "run after job id completes")
 	mayPreempt := fs.String("may-preempt", "", "comma-separated preemptable tags")
@@ -381,6 +398,24 @@ func cmdSubmit(argv []string) int {
 		}
 		estS = &secs
 	}
+	var deadlineS *int64
+	if *deadline != "" {
+		secs, err := parseDurationS(*deadline)
+		if err != nil {
+			fmt.Fprintf(os.Stdout, "jobd submit: %v\n", err)
+			return exitUse
+		}
+		deadlineS = &secs
+	}
+	var stallS *int64
+	if *stallAfter != "" {
+		secs, err := parseDurationS(*stallAfter)
+		if err != nil {
+			fmt.Fprintf(os.Stdout, "jobd submit: %v\n", err)
+			return exitUse
+		}
+		stallS = &secs
+	}
 	var nb *int64
 	if *notBefore != "" {
 		secs, err := parseTimeArg(*notBefore)
@@ -404,15 +439,18 @@ func cmdSubmit(argv []string) int {
 		"idempotency_key": *idem,
 		"queue":           *queue,
 		"requirements": map[string]any{
-			"gpus":         rf.gpus,
-			"vram_each_mb": vramMB,
-			"mem_mb":       rf.memMB,
-			"cpus":         rf.cpus,
-			"tags":         parseComma(rf.tags),
-			"host_pin":     rf.pin,
+			"gpus":          rf.gpus,
+			"vram_each_mb":  vramMB,
+			"mem_mb":        rf.memMB,
+			"cpus":          rf.cpus,
+			"tags":          parseComma(rf.tags),
+			"host_pin":      rf.pin,
+			"allow_foreign": *allowForeign,
 		},
 		"command":          cmd,
 		"est_duration_s":   estS,
+		"deadline_s":       deadlineS,
+		"stall_after_s":    stallS,
 		"not_before":       nb,
 		"depends_on":       deps,
 		"may_preempt_tags": parseComma(*mayPreempt),
@@ -640,6 +678,33 @@ func cmdCancel(argv []string) int {
 	return exitOK
 }
 
+// cmdBeat posts a progress heartbeat: jobd beat <id> [--actor WHO] [--json].
+func cmdBeat(argv []string) int {
+	fs := newFlagSet("beat")
+	jf := jsonFlag(fs)
+	actor := fs.String("actor", "", "actor recorded in the event log")
+	rest, err := parseArgs(fs, argv)
+	if err != nil {
+		return exitUse
+	}
+	if len(rest) != 1 {
+		fmt.Fprintln(os.Stdout, "usage: jobd beat <id> [--json]")
+		return exitUse
+	}
+	body, _ := json.Marshal(map[string]any{"actor": *actor})
+	resp, code := call("POST", "/v1/jobs/"+rest[0]+"/beat", body, *jf)
+	if code != exitOK {
+		return code
+	}
+	if *jf {
+		return exitOK
+	}
+	var m map[string]any
+	_ = json.Unmarshal(resp, &m)
+	fmt.Fprintf(os.Stdout, "job %s beat recorded\n", rest[0])
+	return exitOK
+}
+
 func cmdMove(argv []string) int {
 	fs := newFlagSet("move")
 	jf := jsonFlag(fs)
@@ -763,43 +828,94 @@ func cmdDevices(argv []string) int {
 			fmt.Sprint(d["device_key"]), fmt.Sprint(d["model"]),
 			fmt.Sprint(orDash(d["vram_free_mb"])), fmt.Sprint(d["state"]),
 			fmt.Sprint(d["fenced"]),
+			fmt.Sprint(orDash(d["foreign_occupied"])),
+			fmt.Sprint(orDash(d["last_seen_pid_summary"])),
 		})
 	}
-	table([]string{"ID", "HOST", "DEVICE", "MODEL", "VRAM FREE MB", "STATE", "FENCED"}, rows)
+	table([]string{"ID", "HOST", "DEVICE", "MODEL", "VRAM FREE MB", "STATE", "FENCED", "FOREIGN", "OCCUPIED"}, rows)
+	return exitOK
+}
+
+// cmdDevice is the device admin verb: jobd device config <ext_id>
+// [--max-concurrent N] [--tags a,b].
+func cmdDevice(argv []string) int {
+	if len(argv) > 0 && argv[0] == "config" {
+		return cmdDeviceConfig(argv[1:])
+	}
+	fmt.Fprintln(os.Stdout, "usage: jobd device config <ext_id> [--max-concurrent N] [--tags a,b] [--json]")
+	return exitUse
+}
+
+// cmdDeviceConfig posts POST /v1/devices/{ext_id}/config: jobd device
+// config <ext_id> [--max-concurrent N] [--tags a,b] [--json].
+func cmdDeviceConfig(argv []string) int {
+	fs := newFlagSet("device config")
+	jf := jsonFlag(fs)
+	maxConcurrent := fs.Int("max-concurrent", 0, "max concurrent jobs on this device (0 = leave unchanged)")
+	tags := fs.String("tags", "", "comma-separated device tags (replaces stored tags)")
+	rest, err := parseArgs(fs, argv)
+	if err != nil || len(rest) != 1 {
+		fmt.Fprintln(os.Stdout, "usage: jobd device config <ext_id> [--max-concurrent N] [--tags a,b] [--json]")
+		return exitUse
+	}
+	body := map[string]any{"actor": "cli"}
+	if *maxConcurrent > 0 {
+		body["max_concurrent"] = *maxConcurrent
+	}
+	if *tags != "" {
+		body["tags"] = parseComma(*tags)
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		fmt.Fprintf(os.Stdout, "jobd device config: encode body: %v\n", err)
+		return exitUse
+	}
+	_, code := call("POST", "/v1/devices/"+url.PathEscape(rest[0])+"/config", payload, *jf)
+	if code != exitOK {
+		return code
+	}
+	fmt.Fprintf(os.Stdout, "device %s configured\n", rest[0])
 	return exitOK
 }
 
 // ---------------------------------------------------------------- leases
 
 func cmdLease(argv []string) int {
-	fs := newFlagSet("lease")
-	jf := jsonFlag(fs)
-	if _, err := parseArgs(fs, argv[1:]); err != nil {
-		return exitUse
-	}
 	sub := ""
-	rest := fs.Args()
-	if len(rest) > 0 {
-		sub, rest = rest[0], rest[1:]
+	rest := argv
+	if len(argv) > 0 {
+		sub, rest = argv[0], argv[1:]
 	}
 	switch sub {
 	case "acquire":
+		fs := newFlagSet("lease acquire")
+		jf := jsonFlag(fs)
 		holder := fs.String("holder", "", "lease holder identity")
 		devices := fs.String("devices", "", "comma-separated device keys")
 		tag := fs.String("tag", "", "comma-separated lease tags")
+		expiresIn := fs.String("expires-in", "", "lease TTL (45m | 2700s | 2h); past it the lease expires")
 		if _, err := parseArgs(fs, rest); err != nil {
 			return exitUse
 		}
 		if *holder == "" || *devices == "" {
-			fmt.Fprintln(os.Stdout, "usage: jobd lease acquire --holder <who> --devices a,b [--tag interruptible] [--json]")
+			fmt.Fprintln(os.Stdout, "usage: jobd lease acquire --holder <who> --devices a,b [--tag interruptible] [--expires-in 30m] [--json]")
 			return exitUse
 		}
-		body, _ := json.Marshal(map[string]any{
+		body := map[string]any{
 			"holder":     *holder,
 			"device_ids": parseComma(*devices),
 			"tags":       parseComma(*tag),
-		})
-		resp, code := call("POST", "/v1/leases", body, *jf)
+		}
+		if *expiresIn != "" {
+			secs, err := parseDurationS(*expiresIn)
+			if err != nil {
+				fmt.Fprintf(os.Stdout, "jobd lease acquire: %v\n", err)
+				return exitUse
+			}
+			body["expires_in_s"] = secs
+		}
+		payload, _ := json.Marshal(body)
+		resp, code := call("POST", "/v1/leases", payload, *jf)
 		if code != exitOK {
 			return code
 		}
@@ -811,6 +927,13 @@ func cmdLease(argv []string) int {
 		fmt.Fprintf(os.Stdout, "lease %v acquired\n", m["id"])
 		return exitOK
 	case "release", "renew":
+		fs := newFlagSet("lease " + sub)
+		jf := jsonFlag(fs)
+		pos, err := parseArgs(fs, rest)
+		if err != nil {
+			return exitUse
+		}
+		rest = pos
 		if len(rest) != 1 {
 			fmt.Fprintf(os.Stdout, "usage: jobd lease %s <id> [--json]\n", sub)
 			return exitUse

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -26,6 +27,7 @@ func NewServer(svc *Service, addr string) *http.Server {
 	mux.HandleFunc("GET /v1/jobs/{id}", svc.handleJobGet)
 	mux.HandleFunc("GET /v1/jobs/{id}/estimate", svc.handleJobEstimate)
 	mux.HandleFunc("POST /v1/jobs/{id}/cancel", svc.handleJobCancel)
+	mux.HandleFunc("POST /v1/jobs/{id}/beat", svc.handleJobBeat)
 	mux.HandleFunc("POST /v1/jobs/{id}/move", svc.handleJobMove)
 	mux.HandleFunc("GET /v1/jobs/{id}/logs", svc.handleJobLogs)
 	mux.HandleFunc("GET /v1/jobs/{id}/why", svc.handleJobWhy)
@@ -33,6 +35,7 @@ func NewServer(svc *Service, addr string) *http.Server {
 	mux.HandleFunc("GET /v1/hosts", svc.handleHosts)
 	mux.HandleFunc("POST /v1/hosts", svc.handleHostRegister)
 	mux.HandleFunc("GET /v1/devices", svc.handleDevices)
+	mux.HandleFunc("POST /v1/devices/{ext_id}/config", svc.handleDeviceConfig)
 	mux.HandleFunc("POST /v1/leases", svc.handleLeaseAcquire)
 	mux.HandleFunc("POST /v1/leases/{id}/release", svc.handleLeaseRelease)
 	mux.HandleFunc("POST /v1/leases/{id}/renew", svc.handleLeaseRenew)
@@ -100,12 +103,13 @@ func actorOf(r *http.Request) string {
 // keys of docs/api.md (store.Requirements itself carries no tags, so
 // decoding it directly would drop vram_each_mb et al).
 type requirementsBody struct {
-	GPUs       int      `json:"gpus"`
-	VRAMEachMB int64    `json:"vram_each_mb"`
-	MemMB      int64    `json:"mem_mb"`
-	CPUs       int      `json:"cpus"`
-	Tags       []string `json:"tags"`
-	HostPin    string   `json:"host_pin"`
+	GPUs         int      `json:"gpus"`
+	VRAMEachMB   int64    `json:"vram_each_mb"`
+	MemMB        int64    `json:"mem_mb"`
+	CPUs         int      `json:"cpus"`
+	Tags         []string `json:"tags"`
+	HostPin      string   `json:"host_pin"`
+	AllowForeign bool     `json:"allow_foreign"`
 }
 
 // submitBodyIn mirrors SubmitRequest for decoding, with the tagged
@@ -117,6 +121,8 @@ type submitBodyIn struct {
 	HostPin        string           `json:"host_pin"`
 	Command        []string         `json:"command"`
 	EstDurationS   *int64           `json:"est_duration_s"`
+	DeadlineS      *int64           `json:"deadline_s"`
+	StallAfterS    *int64           `json:"stall_after_s"`
 	NotBefore      *int64           `json:"not_before"`
 	DependsOn      *int64           `json:"depends_on"`
 	MayPreemptTags []string         `json:"may_preempt_tags"`
@@ -130,16 +136,19 @@ func (b submitBodyIn) toSubmitRequest() SubmitRequest {
 		IdempotencyKey: b.IdempotencyKey,
 		Queue:          b.Queue,
 		Requirements: store.Requirements{
-			GPUs:       b.Requirements.GPUs,
-			VRAMEachMB: b.Requirements.VRAMEachMB,
-			MemMB:      b.Requirements.MemMB,
-			CPUs:       b.Requirements.CPUs,
-			Tags:       b.Requirements.Tags,
-			HostPin:    b.Requirements.HostPin,
+			GPUs:         b.Requirements.GPUs,
+			VRAMEachMB:   b.Requirements.VRAMEachMB,
+			MemMB:        b.Requirements.MemMB,
+			CPUs:         b.Requirements.CPUs,
+			Tags:         b.Requirements.Tags,
+			HostPin:      b.Requirements.HostPin,
+			AllowForeign: b.Requirements.AllowForeign,
 		},
 		HostPin:        b.HostPin,
 		Command:        b.Command,
 		EstDurationS:   b.EstDurationS,
+		DeadlineS:      b.DeadlineS,
+		StallAfterS:    b.StallAfterS,
 		NotBefore:      b.NotBefore,
 		DependsOn:      b.DependsOn,
 		MayPreemptTags: b.MayPreemptTags,
@@ -241,6 +250,19 @@ func (s *Service) handleJobCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"id": id, "state": "canceling"})
+}
+
+func (s *Service) handleJobBeat(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	actor := actorOf(r)
+	if err := s.Beat(id, actor); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
 }
 
 func (s *Service) handleJobMove(w http.ResponseWriter, r *http.Request) {
@@ -371,6 +393,8 @@ type deviceView struct {
 	Tags               []string `json:"tags"`
 	MaxConcurrent      int      `json:"max_concurrent"`
 	Fenced             bool     `json:"fenced"`
+	ForeignOccupied    bool     `json:"foreign_occupied"`
+	ForeignPIDs        string   `json:"foreign_pids"`
 	State              string   `json:"state"`
 	LastSeenPidSummary string   `json:"last_seen_pid_summary"`
 }
@@ -389,6 +413,7 @@ func toDeviceViews(devices []store.Device) []deviceView {
 			VRAMTotalMB: d.VRAMTotalMB, VRAMFreeMB: d.VRAMFreeMB,
 			CPUCores: d.CPUCores, MemTotalMB: d.MemTotalMB,
 			Tags: tags, MaxConcurrent: d.MaxConcurrent, Fenced: d.Fenced,
+			ForeignOccupied: d.ForeignOccupied, ForeignPIDs: d.LastSeenPidSummary,
 			State: d.State, LastSeenPidSummary: d.LastSeenPidSummary,
 		})
 	}
@@ -404,24 +429,59 @@ func (s *Service) handleDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, toDeviceViews(devices))
 }
 
-// ---------------------------------------------------------------- leases
-
-func (s *Service) handleLeaseAcquire(w http.ResponseWriter, r *http.Request) {
+// handleDeviceConfig serves POST /v1/devices/{ext_id}/config: operator
+// updates of max_concurrent/tags. Unknown ext id -> 404.
+func (s *Service) handleDeviceConfig(w http.ResponseWriter, r *http.Request) {
+	extID := r.PathValue("ext_id")
+	if extID == "" {
+		errJSON(w, http.StatusBadRequest, "ext_id required")
+		return
+	}
 	var body struct {
-		Holder    string   `json:"holder"`
-		DeviceIDs []string `json:"device_ids"`
-		Tags      []string `json:"tags"`
+		MaxConcurrent *int     `json:"max_concurrent"`
+		Tags          []string `json:"tags"`
+		Actor         string   `json:"actor"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		errJSON(w, http.StatusBadRequest, "decode body: "+err.Error())
 		return
 	}
-	id, err := s.AcquireLease(body.Holder, body.DeviceIDs, body.Tags)
+	mc := 0
+	if body.MaxConcurrent != nil {
+		mc = *body.MaxConcurrent
+	}
+	if err := s.DeviceConfig(extID, mc, body.Tags, body.Actor); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ext_id": extID, "ok": true})
+}
+
+// ---------------------------------------------------------------- leases
+
+func (s *Service) handleLeaseAcquire(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Holder     string   `json:"holder"`
+		DeviceIDs  []string `json:"device_ids"`
+		Tags       []string `json:"tags"`
+		ExpiresInS *int64   `json:"expires_in_s"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		errJSON(w, http.StatusBadRequest, "decode body: "+err.Error())
+		return
+	}
+	id, err := s.AcquireLease(body.Holder, body.DeviceIDs, body.Tags, body.ExpiresInS)
 	if err != nil {
 		errJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"id": id})
+	resp := map[string]any{"id": id}
+	if body.ExpiresInS != nil && *body.ExpiresInS > 0 {
+		resp["expires_at"] = time.Now().UTC().Unix() + *body.ExpiresInS
+	} else {
+		resp["expires_at"] = nil
+	}
+	writeJSON(w, resp)
 }
 
 func (s *Service) handleLeaseRelease(w http.ResponseWriter, r *http.Request) {
