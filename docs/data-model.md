@@ -33,7 +33,8 @@ units; jobs never address raw hosts.
 | vram_total_mb / vram_free_mb | gpu only, from probe |
 | cpu_cores, mem_total_mb | cpu pool |
 | tags | free-form placement labels |
-| foreign_pid_summary | observed processes not launched by gpu-jobd |
+| foreign_occupied | true when a probe saw compute processes jobd did not launch |
+| foreign_pid_summary | compact list of those pids (name + MB), shown by `why` |
 
 ### job
 
@@ -50,7 +51,9 @@ units; jobs never address raw hosts.
 | not_before | earliest start time (UTC); job holds position but cannot start earlier |
 | depends_on | job id; this job starts only after that one reaches a terminal state |
 | may_preempt_tags | e.g. `interruptible`; when at queue front and due, holder is asked to release |
-| deadline_s | optional soft limit; expiry marks the job timed-out |
+| deadline_s | hard cap; expiry -> TERM, grace, KILL -> state `timed_out` |
+| stall_after_s | inactivity cap: no `beat`/started activity for this long -> same TERM/KILL escalation -> `timed_out` |
+| last_beat_at | last heartbeat time (POST /v1/jobs/{id}/beat or `jobd beat`) |
 | state | queued, admitted, running, done, failed, canceled, preempted, timed_out |
 | host_id, device_ids | filled at admission |
 | remote_pid | from detached SSH launch |
@@ -70,6 +73,7 @@ standalone primitive (an inference-server slot is a lease with tag
 | holder | job id or agent session id |
 | device_ids | held resources |
 | tags | `interruptible` marks preemptible-by-request holds |
+| expires_at | optional TTL; PollOnce sweeps `held` leases past TTL to `expired` (dead holders self-release) |
 | acquired_at, released_at | |
 | state | held, released, revoked, expired |
 

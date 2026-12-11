@@ -628,28 +628,65 @@ func cmdLogs(argv []string) int {
 	fs := newFlagSet("logs")
 	jf := jsonFlag(fs)
 	offset := fs.Int64("offset", 0, "byte offset into the log")
+	follow := fs.Bool("follow", false, "poll for new log bytes until the job reaches a terminal state")
 	rest, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse
 	}
 	if len(rest) != 1 {
-		fmt.Fprintln(os.Stdout, "usage: jobd logs <id> [--offset N] [--json]")
+		fmt.Fprintln(os.Stdout, "usage: jobd logs <id> [--offset N] [--follow] [--json]")
 		return exitUse
 	}
-	resp, code := call("GET", fmt.Sprintf("/v1/jobs/%s/logs?offset=%d", rest[0], *offset), nil, *jf)
-	if code != exitOK {
-		return code
-	}
-	var l map[string]any
-	if err := json.Unmarshal(resp, &l); err != nil {
-		fmt.Fprintf(os.Stdout, "jobd logs: decode response: %v\n", err)
-		return exitUse
-	}
-	if *jf {
+	if !*follow {
+		resp, code := call("GET", fmt.Sprintf("/v1/jobs/%s/logs?offset=%d", rest[0], *offset), nil, *jf)
+		if code != exitOK {
+			return code
+		}
+		var l map[string]any
+		if err := json.Unmarshal(resp, &l); err != nil {
+			fmt.Fprintf(os.Stdout, "jobd logs: decode response: %v\n", err)
+			return exitUse
+		}
+		if *jf {
+			return exitOK
+		}
+		fmt.Print(fmt.Sprint(l["data"]))
 		return exitOK
 	}
-	fmt.Print(fmt.Sprint(l["data"]))
-	return exitOK
+	// --follow: incremental read loop; offset advances with each batch,
+	// stop when the job is terminal (raw output; --json is ignored).
+	off := *offset
+	for {
+		resp, code := call("GET", fmt.Sprintf("/v1/jobs/%s/logs?offset=%d", rest[0], off), nil, false)
+		if code != exitOK {
+			return code
+		}
+		var l map[string]any
+		if err := json.Unmarshal(resp, &l); err != nil {
+			fmt.Fprintf(os.Stdout, "jobd logs: decode response: %v\n", err)
+			return exitUse
+		}
+		fmt.Print(fmt.Sprint(l["data"]))
+		if n, ok := l["offset"].(float64); ok {
+			off = int64(n)
+		}
+		st, code := call("GET", fmt.Sprintf("/v1/jobs/%s", rest[0]), nil, true)
+		if code != exitOK {
+			return code
+		}
+		var j struct {
+			State string `json:"state"`
+		}
+		if err := json.Unmarshal(st, &j); err != nil {
+			fmt.Fprintf(os.Stdout, "jobd logs: decode status: %v\n", err)
+			return exitUse
+		}
+		switch j.State {
+		case "done", "failed", "canceled", "preempted", "timed_out":
+			return exitOK
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 func cmdCancel(argv []string) int {

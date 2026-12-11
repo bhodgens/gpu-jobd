@@ -41,10 +41,23 @@ One binary, two roles:
   the broker's HTTP API (`JOBD_URL`).
 
 Agents talk to the same API through an MCP server (`jobd mcp`, stdio
-JSON-RPC) exposing 16 tools: job_submit, job_status, job_list,
+JSON-RPC) exposing 18 tools: job_submit, job_status, job_list,
 job_estimate, job_cancel, job_move, job_logs, job_why_not_scheduled,
-hosts, devices, lease_acquire, lease_release, lease_renew, fence_set,
-fence_clear, events.
+job_beat, hosts, devices, device_config, lease_acquire, lease_release,
+lease_renew, fence_set, fence_clear, events.
+
+## Watchdog and foreign-work protection
+
+- Every job can carry `--deadline` (hard cap: TERM, then KILL after the
+  grace window; job -> `timed_out`) and `--stall-after` (kill when the
+  job stops beating: `jobd beat <id>` or `POST /v1/jobs/{id}/beat`).
+- Leases can carry `--expires-in`: dead holders self-release at TTL.
+- Probes report unmanaged compute processes per card
+  (`nvidia-smi --query-compute-apps`, `rocm-smi --showpids`). The
+  scheduler REFUSES to place work on a card occupied by foreign
+  processes (`jobd why` answers `foreign_work` with the PID summary)
+  unless the job sets `--allow-foreign`. Long-running servers that must
+  share a card should take an `interruptible` lease.
 
 ## Quick start
 

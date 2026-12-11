@@ -13,10 +13,13 @@ Create a job.
     {
       "idempotency_key": "bench-gptq-nightly-2026-12-10",
       "queue": "gpu",
-      "requirements": {"gpus": 1, "vram_each_mb": 16000, "tags": ["v100-or-better"]},
+      "requirements": {"gpus": 1, "vram_each_mb": 16000, "tags": ["v100-or-better"],
+                       "allow_foreign": false},
       "host_pin": null,
       "command": ["bash", "-lc", "~/bench/run.sh"],
       "est_duration_s": 2700,
+      "deadline_s": 7200,
+      "stall_after_s": 900,
       "not_before": null,
       "depends_on": null,
       "may_preempt_tags": [],
@@ -27,7 +30,7 @@ Create a job.
 Duplicate `idempotency_key` returns the original job, HTTP 200 with
 `duplicate: true`.
 
-CLI: `jobd submit --gpus 1 --vram 16g --est 45m --tags v100-or-better -- bash -lc '...'`
+CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign -- bash -lc '...'`
 MCP: `job_submit`
 
 ### status / list
@@ -41,7 +44,9 @@ Queue position, blockers, projected start.
 
     GET /v1/jobs/{id}/estimate
     {"position": 2, "queue_depth": 3, "blockers": [{"job": 7, "est_remaining_s": 1800}],
-     "projected_start": "2026-12-10T05:15:00Z"}
+     "projected_start": 1733769900}
+
+(projected_start: unix seconds UTC; null when no estimate is computable)
 
 CLI: `jobd estimate <id>`
 MCP: `job_estimate`
@@ -50,6 +55,15 @@ MCP: `job_estimate`
     POST /v1/jobs/{id}/cancel     # queued: removed; running: TERM then KILL after grace
 CLI: `jobd cancel <id>`
 MCP: `job_cancel`
+
+### beat
+Heartbeat a running job (resets its `stall_after_s` watchdog clock).
+
+    POST /v1/jobs/{id}/beat   {"actor": "..."}
+    {"ok": true}
+
+CLI: `jobd beat <id>`
+MCP: `job_beat`
 
 ### move (manual reorder)
     POST /v1/jobs/{id}/move   {"position": 1}
@@ -65,15 +79,19 @@ MCP: `job_logs`
 
 ### hosts / devices
     GET /v1/hosts            # state, last probe
-    GET /v1/devices          # inventory incl. foreign_pid_summary
-CLI: `jobd hosts`, `jobd devices`
-MCP: `hosts`, `devices`
+    POST /v1/hosts           # register: {name, ssh_target, ssh_port, tags, actor}
+                             # upserts + probes immediately; 502 on probe failure
+    GET /v1/devices          # inventory incl. foreign_pid_summary + foreign_occupied
+    POST /v1/devices/{ext_id}/config   # {max_concurrent, tags, actor}
+CLI: `jobd hosts`, `jobd hosts add <name> <ssh_target>`, `jobd devices`,
+     `jobd device config <ext_id> --max-concurrent N --tags a,b`
+MCP: `hosts`, `devices`, `device_config`
 
 ### why (schedulability)
 Why a job has not started.
 
     GET /v1/jobs/{id}/why
-    {"reason": "no_fit", "detail": "needs 16000MB free on one gpu; only candidate gpu-box-1:gpu0 has 3400MB (foreign pid 31337 holds 33GB)"}
+    {"reason": "foreign_work", "detail": "needs 1 gpu(s) with 16000MB free each: only candidate gpu-box-1:gpu0 (16800MB free) is occupied by foreign compute work (foreign pids: pid 31337 vllm 33000MB)"}
 
 CLI: `jobd why <id>`
 MCP: `job_why_not_scheduled`
@@ -95,8 +113,11 @@ MCP: `fence_set`, `fence_clear`
 ## MCP tool list (v1)
 
 job_submit, job_status, job_list, job_estimate, job_cancel, job_move,
-job_logs, job_why_not_scheduled, hosts, devices, lease_acquire,
-lease_release, lease_renew, fence_set, fence_clear, events
+job_logs, job_why_not_scheduled, job_beat, hosts, devices, device_config,
+lease_acquire, lease_release, lease_renew, fence_set, fence_clear, events
+(18 tools). Submit arguments include deadline_s, stall_after_s, and
+requirements.allow_foreign; lease_acquire includes expires_in_s;
+device_config sets max_concurrent and tags.
 
 ## Conventions
 
