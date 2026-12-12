@@ -58,6 +58,10 @@ lease_renew, fence_set, fence_clear, events.
   processes (`jobd why` answers `foreign_work` with the PID summary)
   unless the job sets `--allow-foreign`. Long-running servers that must
   share a card should take an `interruptible` lease.
+- Occupancy verdicts carry the age of the probe that produced them: when
+  a card's probe data goes stale (failed probe, or older than the
+  staleness threshold), the scheduler refuses with `probe_stale` instead
+  of inheriting a silent `foreign_work` block forever.
 
 ## Quick start
 

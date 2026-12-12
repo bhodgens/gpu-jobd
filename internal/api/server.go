@@ -397,6 +397,8 @@ type deviceView struct {
 	ForeignPIDs        string   `json:"foreign_pids"`
 	State              string   `json:"state"`
 	LastSeenPidSummary string   `json:"last_seen_pid_summary"`
+	LastProbeAt        *int64   `json:"last_probe_at"`
+	ProbeStale         bool     `json:"probe_stale"`
 }
 
 // toDeviceViews maps devices for JSON output.
@@ -415,6 +417,11 @@ func toDeviceViews(devices []store.Device) []deviceView {
 			Tags: tags, MaxConcurrent: d.MaxConcurrent, Fenced: d.Fenced,
 			ForeignOccupied: d.ForeignOccupied, ForeignPIDs: d.LastSeenPidSummary,
 			State: d.State, LastSeenPidSummary: d.LastSeenPidSummary,
+			LastProbeAt: d.LastProbeAt,
+			// probe_stale: the scheduler marked the host's devices stale
+			// (probe failure), or a foreign mark exists with no probe
+			// timestamp to age it against.
+			ProbeStale: d.State == "stale" || (d.LastProbeAt == nil && d.ForeignOccupied),
 		})
 	}
 	return out

@@ -30,6 +30,12 @@ Create a job.
 Duplicate `idempotency_key` returns the original job, HTTP 200 with
 `duplicate: true`.
 
+Note: a job blocked by a card whose probe data is stale (older than the
+staleness threshold, or marked `stale` after a failed probe) gets reason
+`probe_stale`, with the age of the last successful probe in the detail —
+stale occupancy data refuses fail-safe rather than silently inheriting a
+`foreign_work` block forever.
+
 CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign -- bash -lc '...'`
 MCP: `job_submit`
 
@@ -82,9 +88,16 @@ MCP: `job_logs`
     POST /v1/hosts           # register: {name, ssh_target, ssh_port, tags, actor}
                              # upserts + probes immediately; 502 on probe failure
     GET /v1/devices          # inventory incl. foreign_pid_summary + foreign_occupied
+                             # + last_probe_at (unix s UTC, null if never probed)
+                             # + probe_stale (bool: true when the device state is
+                             #   'stale' - the host's last probe failed, so
+                             #   occupancy/VRAM data is suspect - or a foreign
+                             #   mark exists with no probe timestamp to age it
+                             #   against)
     POST /v1/devices/{ext_id}/config   # {max_concurrent, tags, actor}
 CLI: `jobd hosts`, `jobd hosts add <name> <ssh_target>`, `jobd devices`,
      `jobd device config <ext_id> --max-concurrent N --tags a,b`
+     (`jobd devices` shows an AGE column: time since the last successful probe)
 MCP: `hosts`, `devices`, `device_config`
 
 ### why (schedulability)
@@ -92,6 +105,9 @@ Why a job has not started.
 
     GET /v1/jobs/{id}/why
     {"reason": "foreign_work", "detail": "needs 1 gpu(s) with 16000MB free each: only candidate gpu-box-1:gpu0 (16800MB free) is occupied by foreign compute work (foreign pids: pid 31337 vllm 33000MB)"}
+
+Stable reasons: `no_fit`, `fenced`, `not_before`, `depends_on`,
+`blocked_by_lease`, `foreign_work`, `probe_stale`.
 
 CLI: `jobd why <id>`
 MCP: `job_why_not_scheduled`

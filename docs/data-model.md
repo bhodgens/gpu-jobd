@@ -35,6 +35,16 @@ units; jobs never address raw hosts.
 | tags | free-form placement labels |
 | foreign_occupied | true when a probe saw compute processes jobd did not launch |
 | foreign_pid_summary | compact list of those pids (name + MB), shown by `why` |
+| last_probe_at | unix s UTC of the last successful probe; null if never probed |
+| state | ok, unknown, error, stale (stale = the host's last probe failed; occupancy data suspect) |
+
+Freshness rules: a `foreign_occupied` verdict is only trusted while the
+device's probe data is fresh (age <= the scheduler's `StaleProbeS`
+threshold). Once the data goes stale, the scheduler refuses new jobs on
+that card with reason `probe_stale` (age in the detail) instead of
+letting a stale `foreign_work` mark block admission indefinitely - a
+fail-safe refusal that is explicitly labeled, never a silent
+`foreign_work` block forever.
 
 ### job
 

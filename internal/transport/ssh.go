@@ -345,16 +345,27 @@ func assembleInventory(out string) (DeviceInventory, error) {
 		inv.Devices = append(inv.Devices, rocm...)
 	}
 
-	// Foreign-process attribution. A parser returning a nil map means the
-	// occupancy query produced no rows (tool absent OR nothing running -
-	// indistinguishable over `|| true`), so device ForeignPIDs stay nil:
-	// unknown, never a trusted "empty-ok".
+	// Foreign-process attribution. Tri-state semantics (issue #94 class:
+	// a stale occupied mark must be clearable by a clean probe):
+	//   - rows for a device                        -> occupied
+	//   - query parsed + GPU tooling alive, empty  -> authoritative
+	//     CLEAN for every probed GPU (explicit empty slice)
+	//   - GPU tooling absent or query errored      -> nil = unknown
+	// The GPU tool is "alive" when the main query section parsed at
+	// least one device: nvidia-smi listed cards but --query-compute-apps
+	// returned no rows, which means nothing is running, not "no data".
 	var unattributed []ForeignProcess
-	if apps, err := ParseNvidiaApps([]byte(sections[secCUDAApps]), uuidToKey); err == nil && apps != nil {
-		unattributed = append(unattributed, attachForeign(&inv, apps)...)
+	if apps, err := ParseNvidiaApps([]byte(sections[secCUDAApps]), uuidToKey); err == nil && uuidToKey != nil {
+		unattributed = append(unattributed, attachForeign(&inv, apps, true, "cuda")...)
 	}
-	if pids, err := ParseRocmPIDsJSON([]byte(sections[secRocmPIDs])); err == nil && pids != nil {
-		unattributed = append(unattributed, attachForeign(&inv, pids)...)
+	rocmProbed := false
+	for i := range inv.Devices {
+		if inv.Devices[i].Runtime == "rocm" {
+			rocmProbed = true
+		}
+	}
+	if pids, err := ParseRocmPIDsJSON([]byte(sections[secRocmPIDs])); err == nil && rocmProbed {
+		unattributed = append(unattributed, attachForeign(&inv, pids, true, "rocm")...)
 	}
 	inv.HostForeign = unattributed
 
@@ -374,7 +385,14 @@ func assembleInventory(out string) (DeviceInventory, error) {
 // attachForeign places keyed foreign processes onto matching devices and
 // returns the processes that could not be attributed to any probed
 // device (catch-all key "*" or an unknown card key).
-func attachForeign(inv *DeviceInventory, byKey map[string][]ForeignProcess) []ForeignProcess {
+//
+// trustedEmpty (issue #94): when the occupancy query ran against live
+// GPU tooling, a device with NO rows gets an explicit empty (non-nil)
+// ForeignPIDs slice - an authoritative CLEAN verdict the store can use
+// to clear a previously stale occupied mark. When the query could not
+// run, devices keep nil = unknown and stale marks are preserved instead
+// of being falsely cleared.
+func attachForeign(inv *DeviceInventory, byKey map[string][]ForeignProcess, trustedEmpty bool, runtime string) []ForeignProcess {
 	var host []ForeignProcess
 	for key, procs := range byKey {
 		attached := false
@@ -389,6 +407,18 @@ func attachForeign(inv *DeviceInventory, byKey map[string][]ForeignProcess) []Fo
 		}
 		if !attached {
 			host = append(host, procs...)
+		}
+	}
+	if trustedEmpty {
+		for i := range inv.Devices {
+			// Only clear devices this query actually governs: an empty
+			// nvidia compute-apps output says nothing about rocm cards.
+			if inv.Devices[i].Runtime != runtime {
+				continue
+			}
+			if inv.Devices[i].ForeignPIDs == nil {
+				inv.Devices[i].ForeignPIDs = []ForeignProcess{}
+			}
 		}
 	}
 	return host

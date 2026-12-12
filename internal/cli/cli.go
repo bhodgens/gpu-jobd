@@ -867,10 +867,25 @@ func cmdDevices(argv []string) int {
 			fmt.Sprint(d["fenced"]),
 			fmt.Sprint(orDash(d["foreign_occupied"])),
 			fmt.Sprint(orDash(d["last_seen_pid_summary"])),
+			probeAge(d["last_probe_at"]),
 		})
 	}
-	table([]string{"ID", "HOST", "DEVICE", "MODEL", "VRAM FREE MB", "STATE", "FENCED", "FOREIGN", "OCCUPIED"}, rows)
+	table([]string{"ID", "HOST", "DEVICE", "MODEL", "VRAM FREE MB", "STATE", "FENCED", "FOREIGN", "OCCUPIED", "AGE"}, rows)
 	return exitOK
+}
+
+// probeAge renders seconds since the last successful probe as a compact
+// Go duration ("3m12s"); null/absent last_probe_at -> "-".
+func probeAge(v any) string {
+	secs := asInt64(v)
+	if secs == nil || *secs <= 0 {
+		return "-"
+	}
+	age := time.Now().Unix() - *secs
+	if age < 0 {
+		age = 0
+	}
+	return (time.Duration(age) * time.Second).String()
 }
 
 // cmdDevice is the device admin verb: jobd device config <ext_id>
