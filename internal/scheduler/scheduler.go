@@ -30,6 +30,12 @@ type Options struct {
 	PollIntervalS  int
 	GraceTermS     int
 	Backfill       bool
+	// StaleProbeS is the max age (seconds) of a device's last successful
+	// probe for its foreign-occupancy verdict to be trusted as
+	// "foreign_work". Older (or never-stamped) occupancy data still refuses
+	// the device fail-safe but reports the stable reason "probe_stale"
+	// (issue #94). Default 300.
+	StaleProbeS int
 }
 
 // Blocker describes one job standing between a queued job and the front of
@@ -56,8 +62,8 @@ type Scheduler struct {
 
 	// why records the last admission-refusal reason per job from the
 	// stable set ("no_fit", "fenced", "not_before", "depends_on",
-	// "blocked_by_lease", "foreign_work"); whyDetail the concrete
-	// store-derived detail (02-gates-eta owns that surface).
+	// "blocked_by_lease", "foreign_work", "probe_stale"); whyDetail the
+	// concrete store-derived detail (02-gates-eta owns that surface).
 	why       map[int64]string
 	whyDetail map[int64]string
 
@@ -82,6 +88,9 @@ func New(st store.Store, tp transport.Transport, opts Options) *Scheduler {
 	}
 	if opts.GraceTermS <= 0 {
 		opts.GraceTermS = 10
+	}
+	if opts.StaleProbeS <= 0 {
+		opts.StaleProbeS = 300
 	}
 	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string), canceling: make(map[int64]bool), wdPending: make(map[int64]wdPending)}
 }
@@ -128,6 +137,10 @@ func (s *Scheduler) RegisterHost(h store.Host) error {
 	inv, err := s.tp.Probe(context.Background(), ref)
 	if err != nil {
 		_ = s.st.SetHostState(h.Name, "unreachable", now)
+		// Issue #94: the occupancy/VRAM data on this host's device rows is
+		// now suspect — flag them probe-stale so admission stops trusting
+		// their foreign_work verdicts (and the api surfaces them).
+		_ = s.st.MarkDevicesProbeStale(id, now)
 		return fmt.Errorf("scheduler: RegisterHost(%s): probe: %w", h.Name, err)
 	}
 	for _, r := range inv.Devices {
@@ -153,10 +166,19 @@ func (s *Scheduler) RegisterHost(h store.Host) error {
 		// Persist the fresh occupancy verdict explicitly: UpsertDevice
 		// never writes NULLs over config, but the probe result is the
 		// authority on foreign_occupied for this device (audit fix #4).
+		// SetDeviceProbe additionally stamps device.last_probe_at=now and
+		// pulls the row back to state='ok' after a probe-failure stale
+		// mark (issue #94). Only when the occupancy query actually
+		// answered: on a silent (nil) verdict UpsertDevice preserves the
+		// stored summary and the probe age keeps ticking toward stale.
 		if foreign != nil {
 			if err := s.st.MarkDeviceForeign(qualifiedExtID(h.Name, r.Key),
 				foreignOcc, pidSummary, now); err != nil {
 				return fmt.Errorf("scheduler: RegisterHost(%s): foreign %s: %w", h.Name, r.Key, err)
+			}
+			if err := s.st.SetDeviceProbe(qualifiedExtID(h.Name, r.Key),
+				vramFree, pidSummary, now); err != nil {
+				return fmt.Errorf("scheduler: RegisterHost(%s): probe stamp %s: %w", h.Name, r.Key, err)
 			}
 		}
 	}
@@ -233,6 +255,12 @@ type fleet struct {
 	foreign map[string]string
 	jobUse  map[string]int  // ext_id -> admitted+running job count
 	lease   map[string]bool // ext_id -> under an active held lease
+	// now is the admission tick; staleS is Options.StaleProbeS. A foreign
+	// verdict is only trusted as foreign_work while the device's probe age
+	// is within the threshold (issue #94); older data refuses as
+	// probe_stale.
+	now    int64
+	staleS int64
 }
 
 func (s *Scheduler) loadFleet(now int64) (*fleet, error) {
@@ -242,6 +270,8 @@ func (s *Scheduler) loadFleet(now int64) (*fleet, error) {
 		foreign: make(map[string]string),
 		jobUse:  make(map[string]int),
 		lease:   make(map[string]bool),
+		now:     now,
+		staleS:  int64(s.opt.StaleProbeS),
 	}
 	hosts, err := s.st.ListHosts()
 	if err != nil {
@@ -308,6 +338,15 @@ func (s *Scheduler) loadFleet(now int64) (*fleet, error) {
 	return f, nil
 }
 
+// probeFresh reports whether the device's latest occupancy verdict is
+// trustworthy for a foreign_work refusal (issue #94): the row says 'ok',
+// it carries a probe stamp, and that stamp is within the StaleProbeS
+// threshold of this admission tick.
+func (f *fleet) probeFresh(d store.Device) bool {
+	return d.State == "ok" && d.LastProbeAt != nil &&
+		f.now-*d.LastProbeAt <= f.staleS
+}
+
 // placeable reports whether device d can take another job right now for
 // job j: not fenced, not leased, below max_concurrent, and (unless the job
 // opts in via Requirements.AllowForeign) not occupied by foreign compute
@@ -351,12 +390,18 @@ type fitOutcome struct {
 	devices   []string
 	placeable bool
 	// diagnostics for reason classification:
-	sawFenced  bool // viable-by-VRAM device exists but is fenced
-	sawLeased  bool // viable-by-VRAM device exists but is leased/at max_concurrent
-	sawForeign bool // viable-by-VRAM device exists but has foreign occupancy
+	sawFenced     bool // viable-by-VRAM device exists but is fenced
+	sawLeased     bool // viable-by-VRAM device exists but is leased/at max_concurrent
+	sawForeign    bool // viable-by-VRAM device exists but has FRESH foreign occupancy
+	sawProbeStale bool // viable-by-VRAM device exists with foreign occupancy whose probe data is stale/unknown (issue #94)
 	// foreignDetail carries the pid summary of the first foreign-blocked
 	// candidate so the refusal detail renders real probe data.
 	foreignDetail string
+	// probeStaleExt/probeStaleSum/probeStaleAge describe the first
+	// stale-occupied candidate for the probe_stale refusal detail.
+	probeStaleExt  string
+	probeStaleSum  string
+	probeStaleAgeS int64
 }
 
 // fit searches the fleet for gpus free devices satisfying the job. A nil
@@ -398,13 +443,26 @@ func (f *fleet) fit(j *store.Job) fitOutcome {
 			switch {
 			case f.fenced[d.ExtID]:
 				out.sawFenced = true
-			case isForeign && !j.Req.AllowForeign:
+			case isForeign && !j.Req.AllowForeign && f.probeFresh(d):
 				out.sawForeign = true
 				if out.foreignDetail == "" {
 					if foreignSum != "" {
 						out.foreignDetail = foreignSum
 					} else {
 						out.foreignDetail = d.ExtID
+					}
+				}
+			case isForeign && !j.Req.AllowForeign:
+				// Occupied but the data is stale/unknown: still refused
+				// (fail-safe), labeled probe_stale with its age (issue #94).
+				out.sawProbeStale = true
+				if out.probeStaleExt == "" {
+					out.probeStaleExt = d.ExtID
+					out.probeStaleSum = foreignSum
+					if d.LastProbeAt != nil {
+						out.probeStaleAgeS = f.now - *d.LastProbeAt
+					} else {
+						out.probeStaleAgeS = -1 // never stamped
 					}
 				}
 			case f.lease[d.ExtID] || f.jobUse[d.ExtID] >= d.MaxConcurrent:
@@ -517,6 +575,8 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 					reason = "fenced"
 				case out.sawForeign:
 					reason = "foreign_work"
+				case out.sawProbeStale:
+					reason = "probe_stale"
 				case out.sawLeased:
 					reason = "blocked_by_lease"
 				}
@@ -528,8 +588,11 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 				// A fence is an administrative hold with no projected
 				// start; it holds the line but does not suppress
 				// backfill. Foreign occupancy is the same kind of
-				// open-ended external hold. Capacity/lease blockers do.
-				if blockerRemaining == nil && reason != "fenced" && reason != "foreign_work" {
+				// open-ended external hold, and so is a stale-unknown
+				// occupancy verdict (issue #94: probe_stale behaves like
+				// foreign_work, never a capacity blocker).
+				if blockerRemaining == nil && reason != "fenced" &&
+					reason != "foreign_work" && reason != "probe_stale" {
 					rem := s.estSeconds(j)
 					blockerRemaining = &rem
 				}

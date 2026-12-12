@@ -41,9 +41,10 @@ type Device struct {
 	Tags                                   []string
 	MaxConcurrent                          int
 	Fenced                                 bool
-	State                                  string // ok|unknown|error
+	State                                  string // ok|unknown|error|stale
 	LastSeenPidSummary                     string
-	ForeignOccupied                        bool // probe saw foreign compute on this device
+	ForeignOccupied                        bool   // probe saw foreign compute on this device
+	LastProbeAt                            *int64 // unix s UTC of last successful probe; NULL = never probed (migration 004)
 }
 
 type Requirements struct {
@@ -115,6 +116,8 @@ type Store interface {
 	UpsertDevice(d Device) (int64, error)
 	ListDevices() ([]Device, error)
 	SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary string, ts int64) error
+	SetHostDevicesState(hostID int64, state string, ts int64) error
+	MarkDevicesProbeStale(hostID int64, now int64) error
 	MarkDeviceForeign(extID string, occupied bool, pidSummary string, ts int64) error
 	UpdateDeviceConfig(extID string, maxConcurrent int, tags []string) error
 	CreateJob(j Job) (int64, error) // idempotency_key hit returns existing id
@@ -141,8 +144,21 @@ type Store interface {
 
 // Open opens (creating if needed) the sqlite database at path, applies any
 // pending embedded migrations, and returns the store. ":memory:" is supported.
+//
+// Issue #94 class B: the API server + ServeLoop goroutines write
+// concurrently, so a file-backed database must not surface SQLITE_BUSY (5)
+// on first collision. The modernc.org/sqlite driver honours _pragma query
+// parameters on EVERY pooled connection it opens (verified empirically by
+// TestOpenFileBusyTimeout: PRAGMA busy_timeout returns 5000 on a fresh
+// connection and a contended write blocks and then succeeds instead of
+// erroring), so file paths get busy_timeout(5000) + WAL through the DSN.
+// ":memory:" keeps its single-connection behavior unchanged.
 func Open(path string) (Store, error) {
-	db, err := sql.Open("sqlite", path)
+	dsn := path
+	if isPlainFilePath(path) {
+		dsn = path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %q: %w", path, err)
 	}
@@ -158,6 +174,17 @@ func Open(path string) (Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// isPlainFilePath reports whether path is a bare filesystem path that the
+// store may decorate with _pragma DSN parameters. URIs ("file:..."),
+// in-memory opens, and paths already carrying a query string are left
+// exactly as the caller wrote them.
+func isPlainFilePath(path string) bool {
+	if path == ":memory:" || strings.HasPrefix(path, "file:") || strings.Contains(path, "?") {
+		return false
+	}
+	return path != ""
 }
 
 // Migrations returns the embedded migration SQL strings in file order.

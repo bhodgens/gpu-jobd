@@ -211,11 +211,12 @@ func (s *sqliteStore) UpsertDevice(d Device) (int64, error) {
 	res, err := s.db.Exec(`UPDATE device SET
 			kind = ?, model = ?, runtime = ?, vram_total_mb = ?, vram_free_mb = ?,
 			cpu_cores = ?, mem_total_mb = ?, tags = ?, max_concurrent = ?, state = ?,
-			last_seen_pid_summary = ?, foreign_occupied = ?
+			last_seen_pid_summary = ?, foreign_occupied = ?,
+			last_probe_at = COALESCE(?, last_probe_at)
 		WHERE host_id = ? AND device_key = ?`,
 		kind, d.Model, runtime, d.VRAMTotalMB, d.VRAMFreeMB,
 		d.CPUCores, d.MemTotalMB, tags, maxConc, state,
-		pidSummary, occupied, d.HostID, d.DeviceKey)
+		pidSummary, occupied, d.LastProbeAt, d.HostID, d.DeviceKey)
 	if err != nil {
 		return 0, fmt.Errorf("store: UpsertDevice(%s:%s): %w", hostRef, d.DeviceKey, err)
 	}
@@ -223,11 +224,11 @@ func (s *sqliteStore) UpsertDevice(d Device) (int64, error) {
 		if _, err := s.db.Exec(`INSERT INTO device
 				(host_id, device_key, host_ref, kind, model, runtime, vram_total_mb,
 				 vram_free_mb, cpu_cores, mem_total_mb, tags, max_concurrent, state,
-				 last_seen_pid_summary, foreign_occupied)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				 last_seen_pid_summary, foreign_occupied, last_probe_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			d.HostID, d.DeviceKey, hostRef, kind, d.Model, runtime, d.VRAMTotalMB,
 			d.VRAMFreeMB, d.CPUCores, d.MemTotalMB, tags, maxConc, state,
-			d.LastSeenPidSummary, boolInt(d.ForeignOccupied),
+			d.LastSeenPidSummary, boolInt(d.ForeignOccupied), d.LastProbeAt,
 		); err != nil {
 			return 0, fmt.Errorf("store: UpsertDevice(%s:%s): %w", hostRef, d.DeviceKey, err)
 		}
@@ -244,14 +245,18 @@ func scanDevice(row rowScanner) (*Device, error) {
 	var d Device
 	var tags string
 	var fenced, foreignOcc int
-	var vramTotal, vramFree, cpuCores, memTotal sql.NullInt64
+	var vramTotal, vramFree, cpuCores, memTotal, lastProbe sql.NullInt64
 	if err := row.Scan(&d.ID, &d.HostID, &d.DeviceKey, &d.ExtID, &d.Kind, &d.Model,
 		&d.Runtime, &vramTotal, &vramFree, &cpuCores, &memTotal, &tags,
-		&d.MaxConcurrent, &fenced, &d.State, &d.LastSeenPidSummary, &foreignOcc); err != nil {
+		&d.MaxConcurrent, &fenced, &d.State, &d.LastSeenPidSummary, &foreignOcc, &lastProbe); err != nil {
 		return nil, err
 	}
 	d.Fenced = fenced != 0
 	d.ForeignOccupied = foreignOcc != 0
+	if lastProbe.Valid {
+		v := lastProbe.Int64
+		d.LastProbeAt = &v
+	}
 	if vramTotal.Valid {
 		v := vramTotal.Int64
 		d.VRAMTotalMB = &v
@@ -274,7 +279,8 @@ func scanDevice(row rowScanner) (*Device, error) {
 
 const deviceCols = `id, host_id, device_key, ext_id, kind, model, runtime,
 	vram_total_mb, vram_free_mb, cpu_cores, mem_total_mb, tags,
-	max_concurrent, fenced, state, last_seen_pid_summary, foreign_occupied`
+	max_concurrent, fenced, state, last_seen_pid_summary, foreign_occupied,
+	last_probe_at`
 
 func (s *sqliteStore) ListDevices() ([]Device, error) {
 	rows, err := s.db.Query(`SELECT ` + deviceCols + ` FROM device ORDER BY id`)
@@ -294,10 +300,13 @@ func (s *sqliteStore) ListDevices() ([]Device, error) {
 }
 
 func (s *sqliteStore) SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary string, ts int64) error {
+	// Issue #94: the probe timestamp lands on the DEVICE row too (migration
+	// 004), so the scheduler can age the occupancy verdict per card, not
+	// just per host.
 	res, err := s.db.Exec(`UPDATE device SET
-			vram_free_mb = ?, last_seen_pid_summary = ?, state = 'ok'
+			vram_free_mb = ?, last_seen_pid_summary = ?, state = 'ok', last_probe_at = ?
 		WHERE ext_id = ?`,
-		vramFreeMB, pidSummary, extID)
+		vramFreeMB, pidSummary, ts, extID)
 	if err != nil {
 		return fmt.Errorf("store: SetDeviceProbe(%q): %w", extID, err)
 	}
@@ -310,16 +319,45 @@ func (s *sqliteStore) SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary
 	return nil
 }
 
+// SetHostDevicesState sets every device of hostID to state (one of
+// ok|unknown|error|stale). Used by the probe-failure path so stale
+// occupancy rows stop pretending to be authoritative. Unknown host is not
+// an error (zero rows updated).
+func (s *sqliteStore) SetHostDevicesState(hostID int64, state string, ts int64) error {
+	switch state {
+	case "ok", "unknown", "error", "stale":
+	default:
+		return fmt.Errorf("store: SetHostDevicesState: invalid state %q", state)
+	}
+	if _, err := s.db.Exec(`UPDATE device SET state = ? WHERE host_id = ?`, state, hostID); err != nil {
+		return fmt.Errorf("store: SetHostDevicesState(%d, %q): %w", hostID, state, err)
+	}
+	return nil
+}
+
+// MarkDevicesProbeStale flags all of a host's devices as probe-stale
+// (state='stale', issue #94 shared contract): the last probe FAILED, so
+// occupancy/VRAM data on those rows is suspect. ts is the failure tick.
+func (s *sqliteStore) MarkDevicesProbeStale(hostID int64, now int64) error {
+	if _, err := s.db.Exec(`UPDATE device SET state = 'stale' WHERE host_id = ?`, hostID); err != nil {
+		return fmt.Errorf("store: MarkDevicesProbeStale(%d): %w", hostID, err)
+	}
+	return nil
+}
+
 // MarkDeviceForeign records the probe's foreign-occupancy verdict for a
 // device: occupied=true when the probe saw compute processes the broker
 // does not manage, with a compact pid summary (e.g. "pid 4123
 // test-kvq-fidelity 28100MB") stored as the device's last_seen_pid_summary
 // so refusal details can render real data. Unknown id -> error.
 func (s *sqliteStore) MarkDeviceForeign(extID string, occupied bool, pidSummary string, ts int64) error {
+	// The verdict comes from a probe that actually answered, so it also
+	// refreshes the device's probe age (issue #94: last_probe_at is the
+	// "last authoritative occupancy probe" stamp).
 	res, err := s.db.Exec(`UPDATE device SET
-			foreign_occupied = ?, last_seen_pid_summary = ?
+			foreign_occupied = ?, last_seen_pid_summary = ?, last_probe_at = ?
 		WHERE ext_id = ?`,
-		boolInt(occupied), pidSummary, extID)
+		boolInt(occupied), pidSummary, ts, extID)
 	if err != nil {
 		return fmt.Errorf("store: MarkDeviceForeign(%q): %w", extID, err)
 	}
