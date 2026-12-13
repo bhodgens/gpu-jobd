@@ -18,7 +18,7 @@ func (s *sqliteStore) AddEvent(e Event) error {
 	if actor == "" {
 		actor = "system"
 	}
-	if _, err := s.db.Exec(`INSERT INTO event (ts, actor, type, entity_type, entity_id, detail)
+	if _, err := s.execRetry(`INSERT INTO event (ts, actor, type, entity_type, entity_id, detail)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		e.Ts, actor, e.Type, e.EntityType, e.EntityID, detail); err != nil {
 		return fmt.Errorf("store: AddEvent(%s): %w", e.Type, err)
@@ -64,7 +64,7 @@ func (s *sqliteStore) AddDurationSample(sig string, durS int64, jobID int64, ts 
 	if jobID != 0 {
 		jobRef = jobID
 	}
-	if _, err := s.db.Exec(`INSERT INTO duration_sample (signature, duration_s, job_id, completed_at)
+	if _, err := s.execRetry(`INSERT INTO duration_sample (signature, duration_s, job_id, completed_at)
 		VALUES (?, ?, ?, ?)`, sig, durS, jobRef, ts); err != nil {
 		return fmt.Errorf("store: AddDurationSample(%q): %w", sig, err)
 	}

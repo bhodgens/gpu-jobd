@@ -372,6 +372,7 @@ func cmdSubmit(argv []string) int {
 	priority := fs.String("priority", "normal", "priority")
 	idem := fs.String("idempotency-key", "", "idempotency key")
 	submitter := fs.String("submitter", "", "submitter identity")
+	notify := fs.String("notify", "", "webhook URL POSTed the job's terminal state (http/https)")
 	cmd, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse
@@ -456,6 +457,7 @@ func cmdSubmit(argv []string) int {
 		"may_preempt_tags": parseComma(*mayPreempt),
 		"priority":         *priority,
 		"submitter":        *submitter,
+		"notify_url":       *notify,
 	}
 	b, err := json.Marshal(body)
 	if err != nil {

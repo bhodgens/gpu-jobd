@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gpu-jobd/internal/scheduler"
@@ -47,6 +48,11 @@ func toEventViews(events []store.Event) []eventView {
 type Service struct {
 	St    store.Store
 	Sched *scheduler.Scheduler
+
+	// notifierRef/notifierOnce hold the lazily-built webhook worker
+	// (notify.go) ServeLoop drives; zero value is valid.
+	notifierOnce sync.Once
+	notifierRef  *Notifier
 }
 
 // NewService returns a Service over st and sched.
@@ -69,6 +75,7 @@ type SubmitRequest struct {
 	MayPreemptTags []string           `json:"may_preempt_tags,omitempty"`
 	Priority       string             `json:"priority,omitempty"`
 	Submitter      string             `json:"submitter"`
+	NotifyURL      string             `json:"notify_url,omitempty"` // webhook POSTed on terminal state (migration 005)
 }
 
 // JobView is a job record plus its event log. The embedded Job carries
@@ -147,6 +154,8 @@ func (v JobView) MarshalJSON() ([]byte, error) {
 	} else {
 		m["exit_code"] = nil
 	}
+	m["notify_url"] = v.NotifyURL
+	m["notify_state"] = v.NotifyState
 	m["may_preempt_tags"] = v.MayPreemptTags
 	if len(v.MayPreemptTags) == 0 {
 		m["may_preempt_tags"] = []string{}
@@ -169,6 +178,9 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 	if len(req.Command) == 0 {
 		return JobView{}, false, fmt.Errorf("command must be non-empty")
 	}
+	if err := validateNotifyURL(req.NotifyURL); err != nil {
+		return JobView{}, false, err
+	}
 	if req.Queue == "" {
 		req.Queue = "gpu"
 	}
@@ -189,6 +201,7 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 		MayPreemptTags: req.MayPreemptTags,
 		Priority:       req.Priority,
 		Submitter:      req.Submitter,
+		NotifyURL:      req.NotifyURL,
 		State:          "queued",
 		QueuedAt:       now,
 		CreatedAt:      now,
@@ -568,6 +581,10 @@ func (s *Service) ServeLoop(ctx context.Context) error {
 	defer pollT.Stop()
 	probeT := time.NewTicker(probe)
 	defer probeT.Stop()
+
+	// Notify worker (brief H): pushes terminal-state jobs with a notify_url
+	// to their webhook every notifyTick; stops with ctx.
+	go s.notifyLoop(ctx)
 
 	doPoll := func() {
 		now := time.Now().UTC().Unix()

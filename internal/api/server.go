@@ -128,6 +128,7 @@ type submitBodyIn struct {
 	MayPreemptTags []string         `json:"may_preempt_tags"`
 	Priority       string           `json:"priority"`
 	Submitter      string           `json:"submitter"`
+	NotifyURL      string           `json:"notify_url"`
 }
 
 // toSubmitRequest maps the decoded body to the pinned SubmitRequest.
@@ -154,6 +155,7 @@ func (b submitBodyIn) toSubmitRequest() SubmitRequest {
 		MayPreemptTags: b.MayPreemptTags,
 		Priority:       b.Priority,
 		Submitter:      b.Submitter,
+		NotifyURL:      b.NotifyURL,
 	}
 }
 

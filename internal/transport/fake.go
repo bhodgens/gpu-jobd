@@ -17,6 +17,10 @@ type Fake struct {
 
 	probes      map[string]probeScript
 	failSignals map[string]bool
+
+	// groupKills records every KillGroup call in delivery order
+	// (orphan-cleanup escalations are asserted through KillGroups()).
+	groupKills []groupKillCall
 }
 
 type fakeJob struct {
@@ -25,6 +29,13 @@ type fakeJob struct {
 	logPath  string
 	finished bool
 	exitCode int
+}
+
+// groupKillCall is one recorded KillGroup invocation.
+type groupKillCall struct {
+	Host string
+	PGID int
+	Sig  string
 }
 
 type probeScript struct {
@@ -130,6 +141,41 @@ func (f *Fake) Finish(pid int, exitCode int) {
 		job.exitCode = exitCode
 		f.commands[pid] = job
 	}
+}
+
+// KillGroup records a group-signal request against (host, pgid) — the
+// Fake's GroupKiller seam. Signals are recorded, never executed: a fake
+// process group cannot die twice.
+func (f *Fake) KillGroup(_ context.Context, h HostRef, pgid int, sig string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.groupKills = append(f.groupKills, groupKillCall{Host: h.Name, PGID: pgid, Sig: sig})
+	return nil
+}
+
+// KillGroups returns the recorded KillGroup signals in delivery order
+// (e.g. ["TERM", "KILL"]) — test seam for orphan-cleanup escalations.
+func (f *Fake) KillGroups() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, 0, len(f.groupKills))
+	for _, c := range f.groupKills {
+		out = append(out, c.Sig)
+	}
+	return out
+}
+
+// KillGroupCalls returns every recorded KillGroup invocation with its
+// host and pgid: entries are maps {"host": string, "pgid": int, "sig":
+// string} in delivery order.
+func (f *Fake) KillGroupCalls() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]map[string]any, 0, len(f.groupKills))
+	for _, c := range f.groupKills {
+		out = append(out, map[string]any{"host": c.Host, "pgid": c.PGID, "sig": c.Sig})
+	}
+	return out
 }
 
 // Launched returns the commands launched on the named host, in launch

@@ -14,7 +14,8 @@ import (
 )
 
 // TestToolsListCountEighteen pins the C5 list growth: 16 -> 18 tools with
-// job_beat and device_config present.
+// job_beat and device_config present. (Brief J later raised the total to
+// 19 with job_wait; that count is pinned in TestToolsList.)
 func TestToolsListCountEighteen(t *testing.T) {
 	f := newFixture(t)
 	line := f.server.handle(context.Background(),
@@ -29,8 +30,8 @@ func TestToolsListCountEighteen(t *testing.T) {
 	if err := json.Unmarshal(line, &resp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(resp.Result.Tools) != 18 {
-		t.Fatalf("want 18 tools, got %d", len(resp.Result.Tools))
+	if len(resp.Result.Tools) != 19 {
+		t.Fatalf("want 19 tools, got %d", len(resp.Result.Tools))
 	}
 	names := map[string]bool{}
 	for _, tl := range resp.Result.Tools {

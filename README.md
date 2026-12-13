@@ -41,7 +41,7 @@ One binary, two roles:
   the broker's HTTP API (`JOBD_URL`).
 
 Agents talk to the same API through an MCP server (`jobd mcp`, stdio
-JSON-RPC) exposing 18 tools: job_submit, job_status, job_list,
+JSON-RPC) exposing 19 tools: job_submit, job_status, job_wait, job_list,
 job_estimate, job_cancel, job_move, job_logs, job_why_not_scheduled,
 job_beat, hosts, devices, device_config, lease_acquire, lease_release,
 lease_renew, fence_set, fence_clear, events.
@@ -62,6 +62,20 @@ lease_renew, fence_set, fence_clear, events.
   a card's probe data goes stale (failed probe, or older than the
   staleness threshold), the scheduler refuses with `probe_stale` instead
   of inheriting a silent `foreign_work` block forever.
+- `--notify <url>` (submit) adds a completion back-channel: on a terminal
+  transition the broker POSTs `{job_id, state, exit_code, queue,
+  submitter, ended_at, signature}` to that URL (5 attempts, 5s tick;
+  delivery tracked as `notify_state`). Hermes webhook subscriptions are
+  the intended consumer - an agent session wakes when its job finishes.
+- MCP `job_wait {id, timeout_s (default 600), poll_s (default 3)}`: the
+  agent blocks client-side until the job turns terminal (or the timeout
+  elapses, returning the current state with `timed_out_wait`) instead of
+  burning turns polling `job_status`.
+- `cleanup-orphans` in `may_preempt_tags` (submit flag / API field): when
+  the tagged job ends, the broker TERMs - then KILLs after the grace
+  window - any processes still running on the devices it held, so stray
+  children don't linger as `foreign_work`. Opt-in per job: orphans left
+  by untagged jobs still show up as `foreign_work` and block admission.
 
 ## Quick start
 

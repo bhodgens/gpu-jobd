@@ -73,6 +73,19 @@ type Transport interface {
 	Signal(ctx context.Context, h HostRef, pid int, sig string) error
 }
 
+// GroupKiller is an OPTIONAL capability interface (the Transport contract
+// itself is frozen): backends whose Launch puts the job wrapper at the
+// head of a dedicated process group can signal that whole group by pgid.
+// gpu-jobd's SSH.Launch does exactly this — `setsid nohup bash -c '<cmd>;
+// echo exit=$? > <done>'` makes the wrapper pid == pgid — so grandchildren
+// that outlive the wrapper (daemonized servers, orphaned workers) stay in
+// a group the scheduler can sweep after the job exits. Callers discover
+// the capability with a type assertion; transports that do not implement
+// it simply never offer group cleanup.
+type GroupKiller interface {
+	KillGroup(ctx context.Context, h HostRef, pgid int, sig string) error
+}
+
 // Config tunes SSH connections. Zero values get defaults applied by
 // NewSSH: ConnectTimeout 10s, StrictHostKey false.
 type Config struct {
@@ -87,8 +100,10 @@ var ErrProbeNotImplemented = errString("transport: probe not implemented")
 
 // Compile-time contract checks (C2).
 var (
-	_ Transport = (*SSH)(nil)
-	_ Transport = (*Fake)(nil)
+	_ Transport   = (*SSH)(nil)
+	_ Transport   = (*Fake)(nil)
+	_ GroupKiller = (*SSH)(nil)
+	_ GroupKiller = (*Fake)(nil)
 )
 
 // errString is a tiny constant-error type.

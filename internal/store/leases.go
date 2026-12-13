@@ -47,7 +47,7 @@ func (s *sqliteStore) CreateLease(l Lease) (int64, error) {
 	if state == "" {
 		state = "held"
 	}
-	res, err := s.db.Exec(`INSERT INTO lease (holder, device_ids, tags, acquired_at, released_at, expires_at, state)
+	res, err := s.execRetry(`INSERT INTO lease (holder, device_ids, tags, acquired_at, released_at, expires_at, state)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		l.Holder, deviceIDs, tags, l.AcquiredAt, l.ReleasedAt, l.ExpiresAt, state)
 	if err != nil {
@@ -61,7 +61,7 @@ func (s *sqliteStore) CreateLease(l Lease) (int64, error) {
 }
 
 func (s *sqliteStore) ReleaseLease(id int64, to string, ts int64) error {
-	res, err := s.db.Exec(`UPDATE lease SET state = ?, released_at = ?
+	res, err := s.execRetry(`UPDATE lease SET state = ?, released_at = ?
 		WHERE id = ? AND state = 'held'`, to, ts, id)
 	if err != nil {
 		return fmt.Errorf("store: ReleaseLease(%d): %w", id, err)
@@ -74,7 +74,7 @@ func (s *sqliteStore) ReleaseLease(id int64, to string, ts int64) error {
 
 // SetLeaseExpiry stamps/updates the TTL on a lease. Unknown id -> error.
 func (s *sqliteStore) SetLeaseExpiry(leaseID int64, expiresAt int64) error {
-	res, err := s.db.Exec(`UPDATE lease SET expires_at = ? WHERE id = ?`, expiresAt, leaseID)
+	res, err := s.execRetry(`UPDATE lease SET expires_at = ? WHERE id = ?`, expiresAt, leaseID)
 	if err != nil {
 		return fmt.Errorf("store: SetLeaseExpiry(%d): %w", leaseID, err)
 	}
@@ -110,7 +110,7 @@ func (s *sqliteStore) ExpireLeases(now int64) ([]int64, error) {
 	}
 	for _, id := range ids {
 		// Held-only CAS: a concurrent ReleaseLease wins and this sweep skips it.
-		res, err := s.db.Exec(`UPDATE lease SET state = 'expired', released_at = ?
+		res, err := s.execRetry(`UPDATE lease SET state = 'expired', released_at = ?
 			WHERE id = ? AND state = 'held'`, now, id)
 		if err != nil {
 			return nil, fmt.Errorf("store: ExpireLeases(%d): %w", id, err)
@@ -183,7 +183,7 @@ func (s *sqliteStore) SetFence(f Fence) (int64, error) {
 		now := time.Now().Unix()
 		createdAt = &now
 	}
-	res, err := s.db.Exec(`INSERT INTO fence (device_ids, reason, actor, created_at, until, cleared_at, state)
+	res, err := s.execRetry(`INSERT INTO fence (device_ids, reason, actor, created_at, until, cleared_at, state)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		deviceIDs, f.Reason, f.Actor, createdAt, f.Until, f.ClearedAt, state)
 	if err != nil {
@@ -218,26 +218,23 @@ func insertEventTx(tx *sql.Tx, ts int64, actor, typ, entityType string, entityID
 // audit event atomically (actor 'store' for the event row; the fence's own
 // actor is in the fence record).
 func (s *sqliteStore) ClearFence(id int64, ts int64) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("store: ClearFence(%d): begin: %w", id, err)
-	}
-	defer tx.Rollback()
-
-	res, err := tx.Exec(`UPDATE fence SET state = 'cleared', cleared_at = ?
-		WHERE id = ? AND state = 'active'`, ts, id)
+	err := s.txRetry(func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE fence SET state = 'cleared', cleared_at = ?
+			WHERE id = ? AND state = 'active'`, ts, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return fmt.Errorf("fence not active")
+		}
+		if err := insertEventTx(tx, ts, "store", "fence_cleared", "fence", id,
+			map[string]any{"fence_id": id, "reason": "cleared"}); err != nil {
+			return fmt.Errorf("event: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("store: ClearFence(%d): %w", id, err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("store: ClearFence(%d): fence not active", id)
-	}
-	if err := insertEventTx(tx, ts, "store", "fence_cleared", "fence", id,
-		map[string]any{"fence_id": id, "reason": "cleared"}); err != nil {
-		return fmt.Errorf("store: ClearFence(%d): event: %w", id, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: ClearFence(%d): commit: %w", id, err)
 	}
 	return nil
 }
@@ -270,28 +267,23 @@ func (s *sqliteStore) ExpireFences(now int64) ([]int64, error) {
 		return nil, fmt.Errorf("store: ExpireFences rows: %w", err)
 	}
 	for _, id := range ids {
-		tx, err := s.db.Begin()
-		if err != nil {
-			return nil, fmt.Errorf("store: ExpireFences(%d): begin: %w", id, err)
-		}
-		// Active-only CAS: a concurrent ClearFence wins and this sweep skips it.
-		res, err := tx.Exec(`UPDATE fence SET state = 'cleared', cleared_at = ?
-			WHERE id = ? AND state = 'active'`, now, id)
-		if err != nil {
-			tx.Rollback()
+		// Active-only CAS: a concurrent ClearFence wins and this sweep skips
+		// it. txRetry re-runs the whole transaction only on SQLITE_BUSY, so
+		// a CAS miss never re-executes and double-stamps nothing.
+		err := s.txRetry(func(tx *sql.Tx) error {
+			res, err := tx.Exec(`UPDATE fence SET state = 'cleared', cleared_at = ?
+				WHERE id = ? AND state = 'active'`, now, id)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return errSkipCAS // sentinel: already cleared by someone else
+			}
+			return insertEventTx(tx, now, "store", "fence_cleared", "fence", id,
+				map[string]any{"fence_id": id, "reason": "expired", "until_expired": true})
+		})
+		if err != nil && err != errSkipCAS {
 			return nil, fmt.Errorf("store: ExpireFences(%d): %w", id, err)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			tx.Rollback()
-			continue
-		}
-		if err := insertEventTx(tx, now, "store", "fence_cleared", "fence", id,
-			map[string]any{"fence_id": id, "reason": "expired", "until_expired": true}); err != nil {
-			tx.Rollback()
-			return nil, fmt.Errorf("store: ExpireFences(%d): event: %w", id, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("store: ExpireFences(%d): commit: %w", id, err)
 		}
 	}
 	return ids, nil

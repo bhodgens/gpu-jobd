@@ -60,16 +60,32 @@ fail-safe refusal that is explicitly labeled, never a silent
 | est_duration_s | user estimate; replaced by signature median once history exists |
 | not_before | earliest start time (UTC); job holds position but cannot start earlier |
 | depends_on | job id; this job starts only after that one reaches a terminal state |
-| may_preempt_tags | e.g. `interruptible`; when at queue front and due, holder is asked to release |
+| may_preempt_tags | e.g. `interruptible`; when at queue front and due, holder is asked to release. Convention value `cleanup-orphans`: broker TERM/KILLs processes still running on the job's devices after the job ends (opt-in per job; orphans from untagged jobs still surface as `foreign_work`) |
 | deadline_s | hard cap; expiry -> TERM, grace, KILL -> state `timed_out` |
 | stall_after_s | inactivity cap: no `beat`/started activity for this long -> same TERM/KILL escalation -> `timed_out` |
 | last_beat_at | last heartbeat time (POST /v1/jobs/{id}/beat or `jobd beat`) |
+| notify_url | optional back-channel; on a terminal transition the broker POSTs the completion payload here (see "Terminal notification" below) |
+| notify_state | pending, sent, failed - delivery status of the terminal notification (jobs without notify_url leave it unset) |
 | state | queued, admitted, running, done, failed, canceled, preempted, timed_out |
 | host_id, device_ids | filled at admission |
 | remote_pid | from detached SSH launch |
 | log_path | on-target path, read back over SSH |
 | exit_code, started_at, ended_at | actuals; feed the signature history |
 | signature | normalized command fingerprint for ETA medians |
+
+#### Terminal notification
+
+A job with `notify_url` set gets a push on completion instead of forcing
+pollers. On any terminal transition (`done`, `failed`, `canceled`,
+`preempted`, `timed_out`) the broker POSTs
+`{job_id, state, exit_code, queue, submitter, ended_at, signature}` to
+`notify_url`, with delivery tracked in `notify_state`
+(`pending -> sent`, or `failed`). Delivery retries up to 5 attempts on a
+5-second tick; a URL that never accepts the payload ends `failed` and the
+event log records it - the job's terminal state is authoritative
+regardless of notification outcome. Consumers wire in via Hermes webhook
+subscriptions: an agent session can wake on its job finishing rather than
+burning turns on `job_status`/`job_wait`.
 
 ### lease
 

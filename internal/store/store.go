@@ -71,6 +71,8 @@ type Job struct {
 	DeadlineS             *int64
 	LastBeatAt            *int64 // progress heartbeat (unix s UTC), watchdog stall input
 	StallAfterS           *int64 // stall threshold; NULL = no stall watchdog
+	NotifyURL             string // webhook target for terminal state ('' = none, migration 005)
+	NotifyState           string // none|pending|sent|failed (migration 005)
 	State                 string // queued|admitted|running|done|failed|canceled|preempted|timed_out
 	HostID                *int64
 	DeviceIDs             []string
@@ -122,8 +124,9 @@ type Store interface {
 	UpdateDeviceConfig(extID string, maxConcurrent int, tags []string) error
 	CreateJob(j Job) (int64, error) // idempotency_key hit returns existing id
 	GetJob(id int64) (*Job, error)
-	ListJobs(state, queue string) ([]Job, error) // "" = wildcard
-	QueueFront(queue string) ([]Job, error)      // FIFO: queued_at, id
+	SetNotifyState(jobID int64, state string) error // none|pending|sent|failed
+	ListJobs(state, queue string) ([]Job, error)    // "" = wildcard
+	QueueFront(queue string) ([]Job, error)         // FIFO: queued_at, id
 	Reorder(jobID, position int64, actor string, ts int64) error
 	TransitionJob(id int64, from, to string, ts int64, mutators ...func(*Job)) error
 	CreateLease(l Lease) (int64, error)

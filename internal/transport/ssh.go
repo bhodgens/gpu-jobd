@@ -256,6 +256,25 @@ func (s *SSH) ReadLog(ctx context.Context, h HostRef, logPath string, offset int
 	return []byte(out), offset + int64(len(out)), nil
 }
 
+// KillGroup sends sig ("TERM"|"KILL"|number) to the entire remote process
+// group pgid: `kill -<num> -<pgid>`. Launch's setsid made the wrapper the
+// group leader (pgid == wrapper pid), so this reaches every descendant the
+// job spawned — including grandchildren that daemonized and outlived the
+// wrapper. A group that is already fully dead makes kill report "no such
+// process"; that is not an error for cleanup purposes, so the command ends
+// with `; true` and only a transport-level failure surfaces.
+func (s *SSH) KillGroup(ctx context.Context, h HostRef, pgid int, sig string) error {
+	num, ok := signalNumber(sig)
+	if !ok {
+		return fmt.Errorf("transport: unsupported signal %q", sig)
+	}
+	_, err := s.run(ctx, h, fmt.Sprintf("kill -%d -%d 2>/dev/null; true", num, pgid))
+	if err != nil {
+		return fmt.Errorf("transport: kill group %d on %s: %w", pgid, h.SSHTarget, err)
+	}
+	return nil
+}
+
 // Signal sends sig ("TERM"|"KILL"|"USR1"|number) to the remote pid.
 func (s *SSH) Signal(ctx context.Context, h HostRef, pid int, sig string) error {
 	num, ok := signalNumber(sig)

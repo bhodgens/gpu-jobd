@@ -1,5 +1,5 @@
 // Package mcp implements the MCP stdio front-end: a JSON-RPC 2.0 server
-// over newline-delimited JSON on stdin/stdout, exposing the 18 C5 tools
+// over newline-delimited JSON on stdin/stdout, exposing the 19 C5 tools
 // as thin proxies over the broker HTTP API (docs/api.md). It has no
 // store/scheduler imports - HTTP client only.
 package mcp
@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // protocolVersion is the MCP protocol version spoken by this server.
@@ -349,6 +350,25 @@ func argSlice(args map[string]any, key string) ([]string, error) {
 	return out, nil
 }
 
+// argDurationOpt parses an optional positive number argument, falling
+// back to def when absent. maxVal clamps (>0) or is ignored (0).
+func argDurationOpt(args map[string]any, key string, def, maxVal float64) (float64, error) {
+	if _, ok := args[key]; !ok {
+		return def, nil
+	}
+	f, err := argNumber(args, key)
+	if err != nil {
+		return 0, err
+	}
+	if f <= 0 {
+		return 0, invalidParamsf("argument %q must be a positive number", key)
+	}
+	if maxVal > 0 && f > maxVal {
+		f = maxVal
+	}
+	return f, nil
+}
+
 // argID parses the common required numeric id argument.
 func argID(args map[string]any) (int64, error) {
 	f, err := argNumber(args, "id")
@@ -413,6 +433,7 @@ var allTools = []tool{
 			"may_preempt_tags": arr(),
 			"priority":         str(),
 			"submitter":        str(),
+			"notify_url":       str(),
 			"actor":            str(),
 		}, "queue", "command"),
 		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {
@@ -434,6 +455,32 @@ var allTools = []tool{
 				return nil, err
 			}
 			return s.do(ctx, http.MethodGet, fmt.Sprintf("/v1/jobs/%d", id), nil, nil)
+		},
+	},
+	{
+		name:        "job_wait",
+		description: "Block until a job reaches a terminal state (done, failed, canceled, preempted, timed_out), polling GET /v1/jobs/{id} every poll_s. On timeout returns the last observed non-terminal state with timed_out_wait: true (not an error).",
+		inputSchema: schema(map[string]map[string]any{
+			"id":        num(),
+			"timeout_s": num(),
+			"poll_s":    num(),
+		}, "id"),
+		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {
+			id, err := argID(args)
+			if err != nil {
+				return nil, err
+			}
+			timeoutS, err := argDurationOpt(args, "timeout_s", defaultJobWaitTimeoutS, maxJobWaitTimeoutS)
+			if err != nil {
+				return nil, err
+			}
+			pollS, err := argDurationOpt(args, "poll_s", defaultJobWaitPollS, 0)
+			if err != nil {
+				return nil, err
+			}
+			return s.waitForJob(ctx, id,
+				time.Duration(timeoutS*float64(time.Second)),
+				time.Duration(pollS*float64(time.Second)))
 		},
 	},
 	{
@@ -692,3 +739,82 @@ var toolByName = func() map[string]tool {
 	}
 	return m
 }()
+
+// ------------------------------------------------------------- job_wait
+
+// Job-wait defaults and clamps (seconds). timeout_s is capped at 3600;
+// poll_s is floored at 1 so a mis-typed 0.001 cannot hammer the broker.
+const (
+	defaultJobWaitTimeoutS = 600
+	maxJobWaitTimeoutS     = 3600
+	defaultJobWaitPollS    = 3
+	minJobWaitPollS        = 1
+)
+
+// terminalJobStates are the states that end a job_wait block (docs/data-model.md
+// job.state).
+var terminalJobStates = map[string]bool{
+	"done":      true,
+	"failed":    true,
+	"canceled":  true,
+	"preempted": true,
+	"timed_out": true,
+}
+
+// waitForJob is client-side long-poll over the existing API: GET
+// /v1/jobs/{id} every pollS until the job reports a terminal state, then
+// return {state, exit_code}. On deadline expiry it returns the last
+// observed non-terminal state with timed_out_wait: true - a normal
+// result, not an error. Broker or transport failures during the poll are
+// returned as tool errors. ctx cancellation aborts the loop.
+func (s *mcpServer) waitForJob(ctx context.Context, id int64, timeout, poll time.Duration) (json.RawMessage, error) {
+	if poll < time.Duration(minJobWaitPollS)*time.Second {
+		poll = time.Duration(minJobWaitPollS) * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	path := fmt.Sprintf("/v1/jobs/%d", id)
+	for {
+		raw, err := s.do(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		var job struct {
+			State    string   `json:"state"`
+			ExitCode *float64 `json:"exit_code"`
+		}
+		if err := json.Unmarshal(raw, &job); err != nil {
+			return nil, fmt.Errorf("decode job record: %w", err)
+		}
+		out := map[string]any{"id": id, "state": job.State}
+		if terminalJobStates[job.State] {
+			if job.ExitCode != nil {
+				out["exit_code"] = *job.ExitCode
+			}
+			b, err := json.Marshal(out)
+			if err != nil {
+				return nil, fmt.Errorf("encode wait result: %w", err)
+			}
+			return b, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			out["timed_out_wait"] = true
+			b, err := json.Marshal(out)
+			if err != nil {
+				return nil, fmt.Errorf("encode wait result: %w", err)
+			}
+			return b, nil
+		}
+		sleep := poll
+		if sleep > remaining {
+			sleep = remaining
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}

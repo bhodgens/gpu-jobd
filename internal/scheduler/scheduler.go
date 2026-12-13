@@ -76,6 +76,12 @@ type Scheduler struct {
 	// observed death or the KILL grace deadline); see watchdog.go.
 	wdMu      sync.Mutex
 	wdPending map[int64]wdPending
+
+	// groupKills records in-flight orphan-cleanup escalations (TERM sent
+	// to the exited job's process group, KILL pending after GraceTermS);
+	// see orphan.go. In-memory only — not durable across broker restart.
+	groupMu    sync.Mutex
+	groupKills map[int64]groupCleanupPending
 }
 
 // New returns a Scheduler over st and tp, applying option defaults.
@@ -92,7 +98,7 @@ func New(st store.Store, tp transport.Transport, opts Options) *Scheduler {
 	if opts.StaleProbeS <= 0 {
 		opts.StaleProbeS = 300
 	}
-	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string), canceling: make(map[int64]bool), wdPending: make(map[int64]wdPending)}
+	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string), canceling: make(map[int64]bool), wdPending: make(map[int64]wdPending), groupKills: make(map[int64]groupCleanupPending)}
 }
 
 // WhyNotScheduled lives in gates.go (02-gates-eta) alongside WhyDetail;
@@ -715,6 +721,10 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 		return fmt.Errorf("scheduler: lease expiry sweep: %w", err)
 	}
 
+	// Orphan-cleanup sweep: grace-expired group TERM escalations fire
+	// KILL (opt-in jobs only; see orphan.go).
+	s.escalateGroupKills(ctx, now)
+
 	// Fence sweep: timed fences (until < now) auto-clear (with a
 	// fence_cleared audit event) next to the lease sweep, so ActiveFences
 	// stays truthful for admission and the api layer (audit fix #3).
@@ -830,6 +840,13 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 				Detail: map[string]any{"state": to, "exit_code": code},
 			})
 			s.recordSample(j, now)
+			// Opt-in orphan cleanup fires only after the durable
+			// transition. A user-cancel settled job is excluded: the
+			// Cancel flow already TERM/KILLs the whole tree via
+			// transport.Signal, and double-cleaning races it.
+			if to != "canceled" {
+				s.startGroupCleanup(ctx, now, j, ref)
+			}
 		case "gone":
 			if wdActive {
 				p, _ := s.takePending(j.ID)
@@ -857,6 +874,13 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 				EntityType: "job", EntityID: j.ID,
 				Detail: map[string]any{"reason": reason},
 			})
+			// No group cleanup on the 'gone' path, even for opted-in
+			// jobs: the wrapper died WITHOUT its done marker (broker
+			// down mid-launch, OOM-killed shell), so the group's state
+			// is unknown — children may have never started or may be
+			// legitimately mid-init under a reparented session.
+			// Orphan evidence (marker present) is what licenses the
+			// sweep; ambiguous evidence kills nothing (brief I §3).
 		case "running":
 			// untouched
 		}
