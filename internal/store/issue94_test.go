@@ -2,9 +2,9 @@ package store_test
 
 // issue94_store_test.go covers the issue #94 store surfaces (brief E, new
 // file only — committed gate assertions untouched):
-//   - Open() file DSN carries busy_timeout(5000): a contended write blocks
-//     and then succeeds instead of erroring SQLITE_BUSY (empirical proof,
-//     class B fix),
+//   - Open() file DSN carries busy_timeout(fileBusyTimeoutMS): a contended
+//     write blocks and then succeeds instead of erroring SQLITE_BUSY
+//     (empirical proof, class B fix),
 //   - migration 004: device.last_probe_at round-trips through
 //     UpsertDevice / SetDeviceProbe / MarkDeviceForeign,
 //   - SetHostDevicesState / MarkDevicesProbeStale freshness helpers.
@@ -25,10 +25,8 @@ import (
 
 // TestOpenFileBusyTimeout: two store.Open handles on one file-backed DB.
 // A second raw connection holds a write transaction briefly; the store's
-// own write must BLOCK (busy_timeout 5000 via the DSN) and then succeed.
-// Without the timeout modernc errors SQLITE_BUSY immediately. The elapsed
-// floor also proves the store connection actually waited, and the fresh
-// WAL journal_mode read proves the DSN pragma applied to pooled conns.
+// own write must BLOCK (busy_timeout fileBusyTimeoutMS via the DSN) and
+// then succeed. Without the timeout modernc errors SQLITE_BUSY immediately.
 func TestOpenFileBusyTimeout(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "busy.db")
 

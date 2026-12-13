@@ -142,32 +142,49 @@ type Store interface {
 	DurationMedian(sig string) (*float64, error)
 }
 
+// fileBusyTimeoutMS is the busy_timeout applied to file-backed opens. A
+// contended write blocks up to this long (a blocked WAL auto-checkpoint or an
+// external lock holder) before surfacing SQLITE_BUSY. Observed live lock
+// holds on the broker are ~5s, so 30s absorbs them without erroring and
+// dropping an audit row.
+const fileBusyTimeoutMS = 30000
+
 // Open opens (creating if needed) the sqlite database at path, applies any
 // pending embedded migrations, and returns the store. ":memory:" is supported.
 //
-// Issue #94 class B: the API server + ServeLoop goroutines write
-// concurrently, so a file-backed database must not surface SQLITE_BUSY (5)
-// on first collision. The modernc.org/sqlite driver honours _pragma query
-// parameters on EVERY pooled connection it opens (verified empirically by
-// TestOpenFileBusyTimeout: PRAGMA busy_timeout returns 5000 on a fresh
-// connection and a contended write blocks and then succeeds instead of
-// erroring), so file paths get busy_timeout(5000) + WAL through the DSN.
-// ":memory:" keeps its single-connection behavior unchanged.
+// Issue #94 class B: the API server + ServeLoop + probe goroutines write
+// concurrently, so a file-backed database must never surface SQLITE_BUSY (5)
+// on ordinary collision. Two DSN/pool knobs are applied to file paths:
+//
+//   - busy_timeout(fileBusyTimeoutMS): the modernc.org/sqlite driver honours
+//     _pragma query parameters on EVERY pooled connection it opens (verified
+//     empirically by TestOpenFileBusyTimeout / TestOpenFilePragmas), so a
+//     contended write blocks up to fileBusyTimeoutMS and then succeeds.
+//   - a single pooled connection (SetMaxOpenConns(1)): all writes are
+//     serialized through one SQLite handle, so intra-process writers can
+//     never contend for the WAL write lock against each other. The only
+//     remaining SQLITE_BUSY source is an external lock holder or a blocked
+//     checkpoint, which busy_timeout absorbs.
+//
+// ":memory:" gets the same single-connection cap (an in-memory database must
+// also keep one connection or it is dropped between calls).
 func Open(path string) (Store, error) {
 	dsn := path
 	if isPlainFilePath(path) {
-		dsn = path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		dsn = fmt.Sprintf("%s?_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)",
+			path, fileBusyTimeoutMS)
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %q: %w", path, err)
 	}
-	if path == ":memory:" {
-		// Keep a single pooled connection so the in-memory database survives
-		// between calls (each bare :memory: connection is its own database).
-		db.SetMaxOpenConns(1)
-		db.SetMaxIdleConns(1)
-	}
+	// Single pooled connection for file-backed AND in-memory databases:
+	// every statement runs through one SQLite handle, serializing all writes
+	// and eliminating intra-process WAL write-lock contention. Safe because
+	// no store method holds a connection open across a second s.db call
+	// (multi-statement work runs on a dedicated tx, not s.db).
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	s := &sqliteStore{db: db}
 	if err := s.applyMigrations(); err != nil {
 		db.Close()
