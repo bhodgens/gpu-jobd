@@ -682,7 +682,7 @@ var allTools = []tool{
 	},
 	{
 		name:        "lease_renew",
-		description: "Renew a held lease.",
+		description: "Keepalive - prevents idle expiry (stamps lease activity; leases idle past the broker's lease-idle window auto-expire).",
 		inputSchema: schema(map[string]map[string]any{"id": num(), "actor": str()}, "id"),
 		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {
 			id, err := argID(args)

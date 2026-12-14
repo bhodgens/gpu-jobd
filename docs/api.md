@@ -217,9 +217,14 @@ MCP: `job_why_not_scheduled`
                              # revoked/expired — incl. terminal history; the
                              # UI filters client-side). Row keys: id, holder,
                              # device_ids, tags, acquired_at, released_at,
-                             # expires_at, state
+                             # expires_at, last_activity_at, state
     POST /v1/leases/{id}/release
-    POST /v1/leases/{id}/renew
+    POST /v1/leases/{id}/renew  # keepalive: stamps last_activity_at so the
+                             # idle sweep does not expire the hold
+Idle-lease enforcement: a held lease with no renew, no running job on its
+devices, and no probe-visible device usage for JOBD_LEASE_IDLE_S seconds
+(default 600 = 10 min; 0 disables) auto-expires to `expired`. See
+docs/data-model.md "lease" for the full evidence rules.
 Used by supervisors that hold a slot outside a job (e.g. an inference server).
 
 Orphan cleanup: jobs run with `cleanup_orphans` ON by default (since

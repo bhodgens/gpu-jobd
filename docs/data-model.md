@@ -18,6 +18,8 @@ no resident worker.
 | probe_interval_s | per-host override of the global default |
 | state | up, unreachable, draining, retired |
 | last_probe_at | inventory freshness |
+| load1 | 1-minute load average from the latest probe (migration 008); null when the probe did not report one — feeds cpu_pool lease-activity evidence |
+| last_load_at | unix s UTC of the load1 stamp |
 
 ### device
 
@@ -106,8 +108,32 @@ standalone primitive (an inference-server slot is a lease with tag
 | device_ids | held resources |
 | tags | `interruptible` marks preemptible-by-request holds |
 | expires_at | optional TTL; PollOnce sweeps `held` leases past TTL to `expired` (dead holders self-release) |
+| last_activity_at | unix s UTC of the newest activity evidence (migration 008); stamped at acquire, refreshed by the scheduler sweep and by renew |
 | acquired_at, released_at | |
 | state | held, released, revoked, expired |
+
+Activity rules (brief T): a held lease must keep showing evidence of
+work or it auto-expires to `expired` (audited as a `store_decision`
+`{action:"lease_expired", reason:"idle", lease, idle_s}`). Evidence is
+ANY of:
+
+1. an explicit renew (`POST /v1/leases/{id}/renew` - the keepalive;
+   stamps `last_activity_at = now`);
+2. a running job on the broker whose `device_ids` intersect the lease's
+   devices;
+3. real usage on a leased device at the latest probe: a GPU showing a
+   VRAM draw-down below `vram_total_mb - IdleVRAMMarginMB` (default
+   256 MB), or a `cpu_pool` whose host `load1` exceeds `IdleLoad1`
+   (default 1.0). Host load lands via migration 008
+   (`host.load1` / `host.last_load_at`, -1/NULL when the probe did not
+   report one).
+
+Window: scheduler `Options.LeaseIdleS`, default 600 s (10 min), set via
+`JOBD_LEASE_IDLE_S`; 0 disables the idle sweep (the `expires_at` TTL
+sweep keeps running regardless - whichever deadline fires first wins).
+Per-lease overrides are not in v1 (global option only). Leases with
+evidence are touched at each sweep tick (only when the stamp changes,
+no write churn).
 
 `GET /v1/leases` (migration 007 era route) lists ALL states - including
 terminal rows - so the SPA/CLI can manage externally-created leases;

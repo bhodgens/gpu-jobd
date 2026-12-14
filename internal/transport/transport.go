@@ -54,6 +54,10 @@ type DeviceInventory struct {
 	// card field). They are visible host-wide without lying about
 	// which device they occupy. nil means no occupancy data collected.
 	HostForeign []ForeignProcess
+	// Load1 is the host's 1-minute load average from the latest probe
+	// (brief T cpu_pool activity evidence). -1 = the host did not report
+	// one (absent /proc/loadavg and no usable vm.loadavg).
+	Load1 float64
 }
 
 // JobRuntime is the outcome of a Poll. Status is one of

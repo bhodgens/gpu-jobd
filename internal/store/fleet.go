@@ -100,8 +100,10 @@ func scanHost(row rowScanner) (*Host, error) {
 	var h Host
 	var tags string
 	var lastProbe sql.NullInt64
+	var load1 sql.NullFloat64
+	var lastLoad sql.NullInt64
 	if err := row.Scan(&h.ID, &h.Name, &h.SSHTarget, &h.SSHPort, &tags,
-		&h.ProbeIntervalS, &h.State, &lastProbe); err != nil {
+		&h.ProbeIntervalS, &h.State, &lastProbe, &load1, &lastLoad); err != nil {
 		return nil, err
 	}
 	h.Tags = unmarshalStrings(tags)
@@ -109,12 +111,22 @@ func scanHost(row rowScanner) (*Host, error) {
 		v := lastProbe.Int64
 		h.LastProbeAt = &v
 	}
+	if load1.Valid {
+		v := load1.Float64
+		h.Load1 = &v
+	}
+	if lastLoad.Valid {
+		v := lastLoad.Int64
+		h.LastLoadAt = &v
+	}
 	return &h, nil
 }
 
+const hostCols = `id, name, ssh_target, ssh_port, tags,
+	probe_interval_s, state, last_probe_at, load1, last_load_at`
+
 func (s *sqliteStore) GetHost(name string) (*Host, error) {
-	h, err := scanHost(s.db.QueryRow(`SELECT id, name, ssh_target, ssh_port, tags,
-		probe_interval_s, state, last_probe_at FROM host WHERE name = ?`, name))
+	h, err := scanHost(s.db.QueryRow(`SELECT `+hostCols+` FROM host WHERE name = ?`, name))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -122,8 +134,7 @@ func (s *sqliteStore) GetHost(name string) (*Host, error) {
 }
 
 func (s *sqliteStore) ListHosts() ([]Host, error) {
-	rows, err := s.db.Query(`SELECT id, name, ssh_target, ssh_port, tags,
-		probe_interval_s, state, last_probe_at FROM host ORDER BY id`)
+	rows, err := s.db.Query(`SELECT ` + hostCols + ` FROM host ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: ListHosts: %w", err)
 	}
@@ -147,6 +158,28 @@ func (s *sqliteStore) SetHostState(name, state string, ts int64) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("store: SetHostState(%q): no such host", name)
+	}
+	return nil
+}
+
+// SetHostLoad persists the 1-minute load average observed by the latest
+// probe of a host (brief T: the cpu_pool activity-evidence input). Unknown
+// name -> error. load1 < 0 (probe reported nothing) clears the stamp so a
+// host that stops reporting load does not keep an ancient value alive.
+func (s *sqliteStore) SetHostLoad(name string, load1 float64, ts int64) error {
+	var val any
+	var at any
+	if load1 >= 0 {
+		val = load1
+		at = ts
+	}
+	res, err := s.execRetry(`UPDATE host SET load1 = ?, last_load_at = ? WHERE name = ?`,
+		val, at, name)
+	if err != nil {
+		return fmt.Errorf("store: SetHostLoad(%q): %w", name, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("store: SetHostLoad(%q): no such host", name)
 	}
 	return nil
 }

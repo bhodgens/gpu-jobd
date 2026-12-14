@@ -325,6 +325,30 @@ func cardValue(vram map[string]any, field string) (int64, bool) {
 
 const bytesPerMiB = 1024 * 1024
 
+// ParseLoad1 extracts the host's 1-minute load average from the probe's
+// SYSCTL section (key "load.load1", a float like "3.14" or "0.00").
+// Absent key, empty value, or unparseable value -> -1 (unknown). Total:
+// never panics.
+func ParseLoad1(b []byte) float64 {
+	for _, line := range strings.Split(string(b), "\n") {
+		key, value, found := strings.Cut(line, ":")
+		if !found || strings.TrimSpace(key) != "load.load1" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		// vm.loadavg can leak the full triple ("3.14 2.71 2.31"); the
+		// first field is the 1-minute average.
+		if f := strings.Fields(value); len(f) > 0 {
+			value = f[0]
+		}
+		if v, err := strconv.ParseFloat(value, 64); err == nil && v >= 0 {
+			return v
+		}
+		return -1
+	}
+	return -1
+}
+
 // ParseSysctl parses `sysctl hw.ncpu hw.memsize` (or the /proc
 // equivalents it is fed on Linux) into (cores, memTotalMB). Garbage
 // input returns an error, never a panic.

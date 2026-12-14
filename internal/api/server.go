@@ -605,14 +605,15 @@ func (s *Service) handleLeaseList(w http.ResponseWriter, r *http.Request) {
 			devs = []string{}
 		}
 		out = append(out, map[string]any{
-			"id":          l.ID,
-			"holder":      l.Holder,
-			"device_ids":  devs,
-			"tags":        tags,
-			"acquired_at": l.AcquiredAt,
-			"released_at": l.ReleasedAt,
-			"expires_at":  l.ExpiresAt,
-			"state":       l.State,
+			"id":               l.ID,
+			"holder":           l.Holder,
+			"device_ids":       devs,
+			"tags":             tags,
+			"acquired_at":      l.AcquiredAt,
+			"released_at":      l.ReleasedAt,
+			"expires_at":       l.ExpiresAt,
+			"last_activity_at": l.LastActivityAt,
+			"state":            l.State,
 		})
 	}
 	writeJSON(w, out)

@@ -36,6 +36,22 @@ type Options struct {
 	// the device fail-safe but reports the stable reason "probe_stale"
 	// (issue #94). Default 300.
 	StaleProbeS int
+	// LeaseIdleS is the idle-lease expiry window in seconds (brief T): a
+	// held lease with no activity evidence (renew, running job on its
+	// devices, or probe-reported device usage) for longer than this is
+	// auto-expired by the PollOnce sweep. 0 (the zero value) and negative
+	// DISABLE the idle check (the expires_at TTL sweep keeps running); the
+	// serve wiring reads JOBD_LEASE_IDLE_S with a documented default of
+	// 600 (10 min).
+	LeaseIdleS int
+	// IdleLoad1 is the host load1 above which a cpu_pool device counts as
+	// busy activity evidence for its held leases (brief T). Default 1.0.
+	IdleLoad1 float64
+	// IdleVRAMMarginMB is how much VRAM draw-down below vram_total_mb a
+	// gpu device must show before it counts as busy activity evidence
+	// (brief T; small resident allocations under the margin are noise).
+	// Default 256.
+	IdleVRAMMarginMB int64
 }
 
 // Blocker describes one job standing between a queued job and the front of
@@ -98,6 +114,19 @@ func New(st store.Store, tp transport.Transport, opts Options) *Scheduler {
 	}
 	if opts.StaleProbeS <= 0 {
 		opts.StaleProbeS = 300
+	}
+	// LeaseIdleS is deliberately NOT defaulted here: 0 means DISABLED
+	// (brief T), so a zero-value Options keeps today's lease semantics.
+	// The serve wiring supplies the documented default of 600 via
+	// JOBD_LEASE_IDLE_S. Negative values clamp to disabled.
+	if opts.LeaseIdleS < 0 {
+		opts.LeaseIdleS = 0
+	}
+	if opts.IdleLoad1 <= 0 {
+		opts.IdleLoad1 = 1.0
+	}
+	if opts.IdleVRAMMarginMB <= 0 {
+		opts.IdleVRAMMarginMB = 256
 	}
 	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string), canceling: make(map[int64]bool), wdPending: make(map[int64]wdPending), groupKills: make(map[int64]groupCleanupPending)}
 }
@@ -203,6 +232,12 @@ func (s *Scheduler) RegisterHost(h store.Host) error {
 	}
 	if err := s.st.SetHostState(h.Name, "up", now); err != nil {
 		return err
+	}
+	// Brief T: persist the probe's 1-minute load so the lease-activity
+	// sweep has cpu_pool usage evidence. inv.Load1 < 0 (host did not
+	// report one) clears the stored stamp.
+	if err := s.st.SetHostLoad(h.Name, inv.Load1, now); err != nil {
+		return fmt.Errorf("scheduler: RegisterHost(%s): host load: %w", h.Name, err)
 	}
 	// probe_result audit (brief C finding #2): one event per successful
 	// probe on the host entity, carrying the inventory size and how many

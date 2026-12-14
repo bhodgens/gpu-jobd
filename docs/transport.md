@@ -33,6 +33,9 @@ Run every `probe_interval_s` (default 60s) per host, per runtime:
       --format=csv,noheader,nounits
     rocm-smi --showmeminfo vram --json   # or sysfs for AMD without rocm-smi
     sysctl hw.ncpu hw.memsize            # /proc equivalents on Linux
+    cat /proc/loadavg (first field)      # or sysctl -n vm.loadavg: host load1
+                                         # (brief T lease-activity evidence;
+                                         # absent -> -1 / NULL in the store)
 
 Unreachable probe = host state `unreachable`; its devices stop admitting new
 jobs but running jobs keep their state (they may still be alive; poll will

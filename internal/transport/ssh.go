@@ -310,7 +310,8 @@ func (s *SSH) Probe(ctx context.Context, h HostRef) (DeviceInventory, error) {
 		`echo ===SYSCTL===; ` +
 		`echo "hw.ncpu: $(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"; ` +
 		`echo "hw.memsize: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)000"; ` +
-		`echo "hw.meminfo.memtotal_kb: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)"`
+		`echo "hw.meminfo.memtotal_kb: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)"; ` +
+		`echo "load.load1: $(cat /proc/loadavg 2>/dev/null | cut -d' ' -f1 || sysctl -n vm.loadavg 2>/dev/null | tr -dc '0-9.')"`
 	out, err := s.run(ctx, h, cmd)
 	if err != nil {
 		return DeviceInventory{}, fmt.Errorf("transport: probe %s: %w", h.SSHTarget, err)
@@ -394,6 +395,7 @@ func assembleInventory(out string) (DeviceInventory, error) {
 	}
 	inv.CPUCores = cores
 	inv.MemTotalMB = memMB
+	inv.Load1 = ParseLoad1([]byte(sections[secSysctl]))
 
 	// A host with zero discrete GPUs is valid (CPU-pool-only, e.g. a mac
 	// without nvidia-smi/rocm-smi): the CPU pool device is its schedulable

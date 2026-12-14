@@ -171,9 +171,11 @@ func (s *Scheduler) signalJob(ctx context.Context, j *store.Job, refs map[int64]
 	return s.tp.Signal(ctx, ref, *j.RemotePID, sig) == nil
 }
 
-// leaseExpirySweep expires TTL-breached leases and audits each one. The
-// store-side transition already frees the devices (ActiveLeases filters
-// state='held', which the admission fleet consumes).
+// leaseExpirySweep expires TTL-breached leases (brief A) and then runs the
+// idle-lease activity sweep (brief T), auditing every expiry as a
+// store_decision on the lease. The store-side transition already frees the
+// devices (ActiveLeases filters state='held', which the admission fleet
+// consumes).
 func (s *Scheduler) leaseExpirySweep(now int64) error {
 	ids, err := s.st.ExpireLeases(now)
 	if err != nil {
@@ -187,6 +189,130 @@ func (s *Scheduler) leaseExpirySweep(now int64) error {
 			EntityType: "lease",
 			EntityID:   id,
 			Detail:     map[string]any{"action": "lease_expired", "lease": id},
+		})
+	}
+	return s.leaseActivitySweep(now)
+}
+
+// idleEvidence answers, per device ext_id, whether the latest probe state
+// shows real usage on that device (brief T evidence #3): a GPU with a
+// VRAM draw-down past the margin, or a cpu_pool whose host load1 exceeds
+// the threshold. Built once per sweep tick.
+type idleEvidence struct {
+	busyDevice map[string]bool // ext_id -> device shows real usage
+	runningDev map[string]bool // ext_id -> a running job is on this device
+}
+
+func (s *Scheduler) buildIdleEvidence() (*idleEvidence, error) {
+	ev := &idleEvidence{busyDevice: make(map[string]bool), runningDev: make(map[string]bool)}
+
+	devices, err := s.st.ListDevices()
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: lease activity ListDevices: %w", err)
+	}
+	hosts, err := s.st.ListHosts()
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: lease activity ListHosts: %w", err)
+	}
+	hostLoad := make(map[int64]float64, len(hosts))
+	for _, h := range hosts {
+		if h.Load1 != nil {
+			hostLoad[h.ID] = *h.Load1
+		}
+	}
+	margin := s.opt.IdleVRAMMarginMB
+	for _, d := range devices {
+		switch d.Kind {
+		case "gpu":
+			if d.VRAMTotalMB != nil && d.VRAMFreeMB != nil &&
+				*d.VRAMFreeMB <= *d.VRAMTotalMB-margin {
+				ev.busyDevice[d.ExtID] = true
+			}
+		case "cpu_pool":
+			if load, ok := hostLoad[d.HostID]; ok && load > s.opt.IdleLoad1 {
+				ev.busyDevice[d.ExtID] = true
+			}
+		}
+	}
+
+	running, err := s.st.ListJobs("running", "")
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: lease activity ListJobs(running): %w", err)
+	}
+	for _, j := range running {
+		for _, ext := range j.DeviceIDs {
+			ev.runningDev[ext] = true
+		}
+	}
+	return ev, nil
+}
+
+// leaseActivitySweep enforces brief T: a held lease must keep showing
+// evidence of work — an explicit renew (RenewLease stamps activity), a
+// running job whose devices intersect the lease, or real usage on a leased
+// device at the latest probe. Leases with evidence get last_activity_at
+// refreshed (only when it changes, to avoid write churn); leases whose
+// newest activity stamp is older than Options.LeaseIdleS are released to
+// 'expired' with an audited lease_expired decision (reason "idle",
+// idle_s). LeaseIdleS <= 0 disables the sweep; the expires_at TTL sweep in
+// leaseExpirySweep runs independently, so whichever deadline fires first
+// wins.
+func (s *Scheduler) leaseActivitySweep(now int64) error {
+	if s.opt.LeaseIdleS <= 0 {
+		return nil
+	}
+	leases, err := s.st.ActiveLeases()
+	if err != nil {
+		return fmt.Errorf("scheduler: lease activity ActiveLeases: %w", err)
+	}
+	if len(leases) == 0 {
+		return nil
+	}
+	ev, err := s.buildIdleEvidence()
+	if err != nil {
+		return err
+	}
+	for _, l := range leases {
+		evidence := false
+		for _, ext := range l.DeviceIDs {
+			if ev.runningDev[ext] || ev.busyDevice[ext] {
+				evidence = true
+				break
+			}
+		}
+		if evidence {
+			if l.LastActivityAt == nil || *l.LastActivityAt != now {
+				if err := s.st.TouchLease(l.ID, now); err != nil {
+					return fmt.Errorf("scheduler: lease activity touch %d: %w", l.ID, err)
+				}
+			}
+			continue
+		}
+		idleSince := l.AcquiredAt
+		if l.LastActivityAt != nil && *l.LastActivityAt > idleSince {
+			idleSince = *l.LastActivityAt
+		}
+		idleS := now - idleSince
+		if idleS <= int64(s.opt.LeaseIdleS) {
+			continue
+		}
+		// Held-only CAS inside ReleaseLease: a concurrent release wins and
+		// this sweep skips the lease.
+		if err := s.st.ReleaseLease(l.ID, "expired", now); err != nil {
+			continue
+		}
+		s.logEvent(store.Event{
+			Ts:         now,
+			Actor:      "scheduler",
+			Type:       "store_decision",
+			EntityType: "lease",
+			EntityID:   l.ID,
+			Detail: map[string]any{
+				"action": "lease_expired",
+				"reason": "idle",
+				"lease":  l.ID,
+				"idle_s": idleS,
+			},
 		})
 	}
 	return nil

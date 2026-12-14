@@ -1250,6 +1250,10 @@ func cmdServe(argv []string) int {
 		PollIntervalS:  1,
 		GraceTermS:     10,
 		Backfill:       true,
+		// Brief T: idle-lease expiry knobs (JOBD_LEASE_IDLE_S seconds,
+		// default 600, 0 disables; JOBD_LEASE_IDLE_LOAD1, default 1.0).
+		LeaseIdleS: envIntOr("JOBD_LEASE_IDLE_S", 600),
+		IdleLoad1:  envFloatOr("JOBD_LEASE_IDLE_LOAD1", 1.0),
 	})
 	hosts, err := st.ListHosts()
 	if err != nil {
@@ -1310,6 +1314,27 @@ func homeDir() string {
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return def
+}
+
+// envIntOr reads an integer env override (brief T lease-idle knobs);
+// unset/invalid falls back to def.
+func envIntOr(key string, def int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+// envFloatOr reads a float env override; unset/invalid falls back to def.
+func envFloatOr(key string, def float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
 	}
 	return def
 }

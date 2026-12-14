@@ -11,14 +11,14 @@ import (
 
 // ---------------------------------------------------------------- lease
 
-const leaseCols = `id, holder, device_ids, tags, acquired_at, released_at, expires_at, state`
+const leaseCols = `id, holder, device_ids, tags, acquired_at, released_at, expires_at, last_activity_at, state`
 
 func scanLease(row rowScanner) (*Lease, error) {
 	var l Lease
 	var deviceIDs, tags string
-	var releasedAt, expiresAt sql.NullInt64
+	var releasedAt, expiresAt, lastActivity sql.NullInt64
 	if err := row.Scan(&l.ID, &l.Holder, &deviceIDs, &tags, &l.AcquiredAt,
-		&releasedAt, &expiresAt, &l.State); err != nil {
+		&releasedAt, &expiresAt, &lastActivity, &l.State); err != nil {
 		return nil, err
 	}
 	l.DeviceIDs = unmarshalStrings(deviceIDs)
@@ -30,6 +30,10 @@ func scanLease(row rowScanner) (*Lease, error) {
 	if expiresAt.Valid {
 		v := expiresAt.Int64
 		l.ExpiresAt = &v
+	}
+	if lastActivity.Valid {
+		v := lastActivity.Int64
+		l.LastActivityAt = &v
 	}
 	return &l, nil
 }
@@ -47,9 +51,16 @@ func (s *sqliteStore) CreateLease(l Lease) (int64, error) {
 	if state == "" {
 		state = "held"
 	}
-	res, err := s.execRetry(`INSERT INTO lease (holder, device_ids, tags, acquired_at, released_at, expires_at, state)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		l.Holder, deviceIDs, tags, l.AcquiredAt, l.ReleasedAt, l.ExpiresAt, state)
+	// Brief T: a fresh lease starts with activity evidence at acquisition
+	// time (the idle clock begins at acquire). An explicit LastActivityAt
+	// on the incoming struct round-trips instead.
+	lastActivity := l.AcquiredAt
+	if l.LastActivityAt != nil {
+		lastActivity = *l.LastActivityAt
+	}
+	res, err := s.execRetry(`INSERT INTO lease (holder, device_ids, tags, acquired_at, released_at, expires_at, last_activity_at, state)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		l.Holder, deviceIDs, tags, l.AcquiredAt, l.ReleasedAt, l.ExpiresAt, lastActivity, state)
 	if err != nil {
 		return 0, fmt.Errorf("store: CreateLease: %w", err)
 	}
@@ -80,6 +91,22 @@ func (s *sqliteStore) SetLeaseExpiry(leaseID int64, expiresAt int64) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("store: SetLeaseExpiry(%d): lease not found", leaseID)
+	}
+	return nil
+}
+
+// TouchLease stamps lease.last_activity_at = ts — the keepalive evidence
+// sink for brief T (explicit renew, running-job intersection, or probe
+// device usage). The scheduler only calls it when the stamp actually
+// changes, so an idle-but-alive lease does not rewrite the row every tick.
+// Unknown id -> error.
+func (s *sqliteStore) TouchLease(leaseID int64, ts int64) error {
+	res, err := s.execRetry(`UPDATE lease SET last_activity_at = ? WHERE id = ?`, ts, leaseID)
+	if err != nil {
+		return fmt.Errorf("store: TouchLease(%d): %w", leaseID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("store: TouchLease(%d): lease not found", leaseID)
 	}
 	return nil
 }

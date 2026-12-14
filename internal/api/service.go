@@ -616,9 +616,10 @@ func (s *Service) ReleaseLease(id int64, to string) error {
 	return s.St.ReleaseLease(id, to, time.Now().UTC().Unix())
 }
 
-// RenewLease extends a held lease by re-stamping its acquisition time
-// (v1 semantics: a held lease does not expire on its own; renewal is the
-// keep-alive audit marker).
+// RenewLease is the lease keepalive (brief T): it stamps
+// last_activity_at = now so the idle-expiry sweep (LeaseIdleS, default
+// 600 s) does not expire the hold, and records the lease_renewed audit
+// event. Leases without any renew/job/probe-usage evidence auto-expire.
 func (s *Service) RenewLease(id int64) error {
 	leases, err := s.St.ActiveLeases()
 	if err != nil {
@@ -626,6 +627,9 @@ func (s *Service) RenewLease(id int64) error {
 	}
 	for _, l := range leases {
 		if l.ID == id {
+			if err := s.St.TouchLease(id, time.Now().UTC().Unix()); err != nil {
+				return fmt.Errorf("api: RenewLease(%d): touch: %w", id, err)
+			}
 			_ = s.St.AddEvent(store.Event{
 				Ts: time.Now().UTC().Unix(), Actor: "api", Type: "lease_renewed",
 				EntityType: "lease", EntityID: id, Detail: map[string]any{"holder": l.Holder},

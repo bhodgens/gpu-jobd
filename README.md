@@ -81,6 +81,12 @@ CLI and MCP clients need no session cookies.
   grace window; job -> `timed_out`) and `--stall-after` (kill when the
   job stops beating: `jobd beat <id>` or `POST /v1/jobs/{id}/beat`).
 - Leases can carry `--expires-in`: dead holders self-release at TTL.
+- Leases auto-expire after 10 min without renew/running-job/device-usage
+  evidence (`JOBD_LEASE_IDLE_S`, default 600, 0 disables): a held lease
+  stays alive only while `jobd lease renew` keeps landing, a broker-managed
+  job runs on its devices, or the latest probe shows the leased card busy
+  (GPU VRAM draw-down >256 MB, or host load1 > `JOBD_LEASE_IDLE_LOAD1`,
+  default 1.0). Dead agents stop squatting GPUs.
 - Probes report unmanaged compute processes per card
   (`nvidia-smi --query-compute-apps`, `rocm-smi --showpids`). Each job
   carries a `foreign_policy` choosing how the scheduler treats cards

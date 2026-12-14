@@ -30,6 +30,8 @@ type Host struct {
 	ProbeIntervalS  int
 	State           string // up|unreachable|draining|retired
 	LastProbeAt     *int64
+	Load1           *float64 // 1-minute load average from the latest probe (migration 008); NULL = never reported
+	LastLoadAt      *int64   // unix s UTC of the load1 stamp (migration 008)
 }
 
 type Device struct {
@@ -93,6 +95,7 @@ type Lease struct {
 	AcquiredAt      int64
 	ReleasedAt      *int64
 	ExpiresAt       *int64 // TTL; NULL = no expiry. Past -> 'expired' via ExpireLeases
+	LastActivityAt  *int64 // unix s UTC of last activity evidence (renew / running job / device usage); NULL = never touched since acquire (migration 008)
 	State           string // held|released|revoked|expired
 }
 
@@ -118,6 +121,7 @@ type Store interface {
 	GetHost(name string) (*Host, error)
 	ListHosts() ([]Host, error)
 	SetHostState(name, state string, ts int64) error
+	SetHostLoad(name string, load1 float64, ts int64) error // latest probe load1; negative = absent (brief T, migration 008)
 	UpsertDevice(d Device) (int64, error)
 	ListDevices() ([]Device, error)
 	SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary string, ts int64) error
@@ -138,7 +142,8 @@ type Store interface {
 	ListLeases(state string) ([]Lease, error) // '' = all states incl. terminal (lease list route)
 	Beat(jobID int64, ts int64) error         // record a progress heartbeat
 	SetLeaseExpiry(leaseID int64, expiresAt int64) error
-	ExpireLeases(now int64) ([]int64, error) // held AND expires_at < now -> expired, returns ids
+	TouchLease(leaseID int64, ts int64) error // stamp lease activity evidence time (brief T; unknown id -> error)
+	ExpireLeases(now int64) ([]int64, error)  // held AND expires_at < now -> expired, returns ids
 	SetFence(f Fence) (int64, error)
 	ClearFence(id int64, ts int64) error
 	ActiveFences() ([]Fence, error)
