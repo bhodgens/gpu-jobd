@@ -45,9 +45,11 @@ func NewServer(svc *Service, addr string) *http.Server {
 	apiMux.HandleFunc("GET /v1/devices", svc.handleDevices)
 	apiMux.HandleFunc("POST /v1/devices/{ext_id}/config", svc.handleDeviceConfig)
 	apiMux.HandleFunc("POST /v1/leases", svc.handleLeaseAcquire)
+	apiMux.HandleFunc("GET /v1/leases", svc.handleLeaseList)
 	apiMux.HandleFunc("POST /v1/leases/{id}/release", svc.handleLeaseRelease)
 	apiMux.HandleFunc("POST /v1/leases/{id}/renew", svc.handleLeaseRenew)
 	apiMux.HandleFunc("POST /v1/fences", svc.handleFenceSet)
+	apiMux.HandleFunc("GET /v1/fences", svc.handleFenceList)
 	apiMux.HandleFunc("POST /v1/fences/{id}/clear", svc.handleFenceClear)
 
 	// Web UI: sessions, embedded SPA on mux; /web/api proxy via wh.
@@ -128,15 +130,20 @@ func actorOf(r *http.Request) string {
 
 // requirementsBody mirrors store.Requirements with the snake_case JSON
 // keys of docs/api.md (store.Requirements itself carries no tags, so
-// decoding it directly would drop vram_each_mb et al).
+// decoding it directly would drop vram_each_mb et al). foreign_policy /
+// fit_margin_mb (migration 007) are accepted here too for the SPA's
+// requirements-level form; the decoder folds them into the top-level
+// request fields when those are absent (top-level wins).
 type requirementsBody struct {
-	GPUs         int      `json:"gpus"`
-	VRAMEachMB   int64    `json:"vram_each_mb"`
-	MemMB        int64    `json:"mem_mb"`
-	CPUs         int      `json:"cpus"`
-	Tags         []string `json:"tags"`
-	HostPin      string   `json:"host_pin"`
-	AllowForeign bool     `json:"allow_foreign"`
+	GPUs          int      `json:"gpus"`
+	VRAMEachMB    int64    `json:"vram_each_mb"`
+	MemMB         int64    `json:"mem_mb"`
+	CPUs          int      `json:"cpus"`
+	Tags          []string `json:"tags"`
+	HostPin       string   `json:"host_pin"`
+	AllowForeign  bool     `json:"allow_foreign"`
+	ForeignPolicy string   `json:"foreign_policy"`
+	FitMarginMB   *int64   `json:"fit_margin_mb"`
 }
 
 // submitBodyIn mirrors SubmitRequest for decoding, with the tagged
@@ -157,10 +164,20 @@ type submitBodyIn struct {
 	Submitter      string           `json:"submitter"`
 	NotifyURL      string           `json:"notify_url"`
 	CleanupOrphans bool             `json:"cleanup_orphans"`
+	ForeignPolicy  string           `json:"foreign_policy"`
+	FitMarginMB    *int64           `json:"fit_margin_mb"`
 }
 
 // toSubmitRequest maps the decoded body to the pinned SubmitRequest.
 func (b submitBodyIn) toSubmitRequest() SubmitRequest {
+	policy := b.ForeignPolicy
+	if policy == "" {
+		policy = b.Requirements.ForeignPolicy
+	}
+	margin := b.FitMarginMB
+	if margin == nil {
+		margin = b.Requirements.FitMarginMB
+	}
 	return SubmitRequest{
 		IdempotencyKey: b.IdempotencyKey,
 		Queue:          b.Queue,
@@ -185,6 +202,8 @@ func (b submitBodyIn) toSubmitRequest() SubmitRequest {
 		Submitter:      b.Submitter,
 		NotifyURL:      b.NotifyURL,
 		CleanupOrphans: b.CleanupOrphans,
+		ForeignPolicy:  policy,
+		FitMarginMB:    margin,
 	}
 }
 
@@ -546,6 +565,38 @@ func (s *Service) handleLeaseRenew(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"id": id, "state": "held"})
 }
 
+// handleLeaseList serves GET /v1/leases?state=held: ALL lease states by
+// default (held|released|revoked|expired — the SPA filters client-side).
+func (s *Service) handleLeaseList(w http.ResponseWriter, r *http.Request) {
+	leases, err := s.Leases(r.URL.Query().Get("state"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(leases))
+	for _, l := range leases {
+		tags := l.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		devs := l.DeviceIDs
+		if devs == nil {
+			devs = []string{}
+		}
+		out = append(out, map[string]any{
+			"id":          l.ID,
+			"holder":      l.Holder,
+			"device_ids":  devs,
+			"tags":        tags,
+			"acquired_at": l.AcquiredAt,
+			"released_at": l.ReleasedAt,
+			"expires_at":  l.ExpiresAt,
+			"state":       l.State,
+		})
+	}
+	writeJSON(w, out)
+}
+
 // ---------------------------------------------------------------- fences
 
 func (s *Service) handleFenceSet(w http.ResponseWriter, r *http.Request) {
@@ -577,4 +628,32 @@ func (s *Service) handleFenceClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"id": id, "state": "cleared"})
+}
+
+// handleFenceList serves GET /v1/fences?state=active: ALL fence rows by
+// default (active + cleared/expired history; the SPA filters client-side).
+func (s *Service) handleFenceList(w http.ResponseWriter, r *http.Request) {
+	fences, err := s.Fences(r.URL.Query().Get("state"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(fences))
+	for _, f := range fences {
+		devs := f.DeviceIDs
+		if devs == nil {
+			devs = []string{}
+		}
+		out = append(out, map[string]any{
+			"id":         f.ID,
+			"device_ids": devs,
+			"reason":     f.Reason,
+			"actor":      f.Actor,
+			"created_at": f.CreatedAt,
+			"until":      f.Until,
+			"cleared_at": f.ClearedAt,
+			"state":      f.State,
+		})
+	}
+	writeJSON(w, out)
 }

@@ -62,8 +62,9 @@ type Scheduler struct {
 
 	// why records the last admission-refusal reason per job from the
 	// stable set ("no_fit", "fenced", "not_before", "depends_on",
-	// "blocked_by_lease", "foreign_work", "probe_stale"); whyDetail the
-	// concrete store-derived detail (02-gates-eta owns that surface).
+	// "blocked_by_lease", "foreign_work", "probe_stale", "foreign_fit");
+	// whyDetail the concrete store-derived detail (02-gates-eta owns that
+	// surface).
 	why       map[int64]string
 	whyDetail map[int64]string
 
@@ -353,10 +354,51 @@ func (f *fleet) probeFresh(d store.Device) bool {
 		f.now-*d.LastProbeAt <= f.staleS
 }
 
+// jobForeignPolicy resolves the foreign-occupancy policy (migration 007
+// contract): the explicit Job.ForeignPolicy wins; an empty value falls back
+// to the legacy Requirements.AllowForeign mapping (true -> ignore,
+// false/absent -> block) so in-memory or pre-007 job shapes behave exactly
+// as before.
+func jobForeignPolicy(j *store.Job) string {
+	switch j.ForeignPolicy {
+	case "block", "fit", "ignore":
+		return j.ForeignPolicy
+	}
+	if j.Req.AllowForeign {
+		return "ignore"
+	}
+	return "block"
+}
+
+// jobFitMargin returns the fit-policy safety margin: the job's
+// FitMarginMB, or the documented 2048 MB default when unset.
+func jobFitMargin(j *store.Job) int64 {
+	if j.FitMarginMB > 0 {
+		return j.FitMarginMB
+	}
+	return 2048
+}
+
+// fitFreeOK reports the pure VRAM headroom test of policy=fit (contract):
+// the live free reading exists and free - margin >= vram_each_mb. Probe
+// freshness is checked separately (stale verdicts refuse as probe_stale).
+func fitFreeOK(d store.Device, j *store.Job) bool {
+	return d.VRAMFreeMB != nil &&
+		*d.VRAMFreeMB-jobFitMargin(j) >= j.Req.VRAMEachMB
+}
+
+// fitAccepts is the full policy=fit admission test for one foreign-occupied
+// device: fresh probe verdict plus the live-free-minus-margin headroom.
+// CPU pools never carry foreign verdicts, so this only gates GPU placement.
+func (f *fleet) fitAccepts(d store.Device, j *store.Job) bool {
+	return f.probeFresh(d) && fitFreeOK(d, j)
+}
+
 // placeable reports whether device d can take another job right now for
-// job j: not fenced, not leased, below max_concurrent, and (unless the job
-// opts in via Requirements.AllowForeign) not occupied by foreign compute
-// processes seen by the latest probe.
+// job j: not fenced, not leased, below max_concurrent, and allowed by the
+// job's foreign_policy (block: fresh foreign occupancy refuses; fit: the
+// card may host despite foreign occupancy with a fresh probe and enough
+// live free minus the margin; ignore: no foreign check at all).
 func (f *fleet) placeable(d store.Device, j *store.Job) bool {
 	if f.fenced[d.ExtID] {
 		return false
@@ -364,8 +406,15 @@ func (f *fleet) placeable(d store.Device, j *store.Job) bool {
 	if f.lease[d.ExtID] {
 		return false
 	}
-	if !j.Req.AllowForeign {
-		if _, occ := f.foreign[d.ExtID]; occ {
+	if _, occ := f.foreign[d.ExtID]; occ {
+		switch jobForeignPolicy(j) {
+		case "ignore":
+			// foreign check skipped entirely
+		case "fit":
+			if !f.fitAccepts(d, j) {
+				return false
+			}
+		default: // block
 			return false
 		}
 	}
@@ -400,6 +449,7 @@ type fitOutcome struct {
 	sawLeased     bool // viable-by-VRAM device exists but is leased/at max_concurrent
 	sawForeign    bool // viable-by-VRAM device exists but has FRESH foreign occupancy
 	sawProbeStale bool // viable-by-VRAM device exists with foreign occupancy whose probe data is stale/unknown (issue #94)
+	sawForeignFit bool // policy=fit: viable device has FRESH foreign occupancy but free minus margin is short
 	// foreignDetail carries the pid summary of the first foreign-blocked
 	// candidate so the refusal detail renders real probe data.
 	foreignDetail string
@@ -408,6 +458,12 @@ type fitOutcome struct {
 	probeStaleExt  string
 	probeStaleSum  string
 	probeStaleAgeS int64
+	// foreignFitExt/foreignFitSum/foreignFitFree describe the first
+	// fit-policy candidate whose live free minus margin was insufficient
+	// (migration 007 foreign_fit refusal detail).
+	foreignFitExt  string
+	foreignFitSum  string
+	foreignFitFree int64
 }
 
 // fit searches the fleet for gpus free devices satisfying the job. A nil
@@ -446,10 +502,11 @@ func (f *fleet) fit(j *store.Job) fitOutcome {
 			}
 			// Viable by VRAM: classify why it is not placeable.
 			foreignSum, isForeign := f.foreign[d.ExtID]
+			policy := jobForeignPolicy(j)
 			switch {
 			case f.fenced[d.ExtID]:
 				out.sawFenced = true
-			case isForeign && !j.Req.AllowForeign && f.probeFresh(d):
+			case isForeign && policy == "block" && f.probeFresh(d):
 				out.sawForeign = true
 				if out.foreignDetail == "" {
 					if foreignSum != "" {
@@ -458,7 +515,7 @@ func (f *fleet) fit(j *store.Job) fitOutcome {
 						out.foreignDetail = d.ExtID
 					}
 				}
-			case isForeign && !j.Req.AllowForeign:
+			case isForeign && policy == "block":
 				// Occupied but the data is stale/unknown: still refused
 				// (fail-safe), labeled probe_stale with its age (issue #94).
 				out.sawProbeStale = true
@@ -469,6 +526,30 @@ func (f *fleet) fit(j *store.Job) fitOutcome {
 						out.probeStaleAgeS = f.now - *d.LastProbeAt
 					} else {
 						out.probeStaleAgeS = -1 // never stamped
+					}
+				}
+			case isForeign && policy == "fit" && !f.probeFresh(d):
+				// Fit still refuses fail-safe on stale/unknown occupancy
+				// data — probe_stale semantics unchanged (contract).
+				out.sawProbeStale = true
+				if out.probeStaleExt == "" {
+					out.probeStaleExt = d.ExtID
+					out.probeStaleSum = foreignSum
+					if d.LastProbeAt != nil {
+						out.probeStaleAgeS = f.now - *d.LastProbeAt
+					} else {
+						out.probeStaleAgeS = -1 // never stamped
+					}
+				}
+			case isForeign && policy == "fit" && !fitFreeOK(d, j):
+				// Fresh verdict, but live free minus the margin is short:
+				// the foreign_fit refusal (contract detail template).
+				out.sawForeignFit = true
+				if out.foreignFitExt == "" {
+					out.foreignFitExt = d.ExtID
+					out.foreignFitSum = foreignSum
+					if d.VRAMFreeMB != nil {
+						out.foreignFitFree = *d.VRAMFreeMB
 					}
 				}
 			case f.lease[d.ExtID] || f.jobUse[d.ExtID] >= d.MaxConcurrent:
@@ -583,6 +664,8 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 					reason = "foreign_work"
 				case out.sawProbeStale:
 					reason = "probe_stale"
+				case out.sawForeignFit:
+					reason = "foreign_fit"
 				case out.sawLeased:
 					reason = "blocked_by_lease"
 				}
@@ -596,9 +679,12 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 				// backfill. Foreign occupancy is the same kind of
 				// open-ended external hold, and so is a stale-unknown
 				// occupancy verdict (issue #94: probe_stale behaves like
-				// foreign_work, never a capacity blocker).
+				// foreign_work, never a capacity blocker). A foreign_fit
+				// refusal is foreign occupancy too — the card capacity
+				// itself is what a no_fit would report (contract).
 				if blockerRemaining == nil && reason != "fenced" &&
-					reason != "foreign_work" && reason != "probe_stale" {
+					reason != "foreign_work" && reason != "probe_stale" &&
+					reason != "foreign_fit" {
 					rem := s.estSeconds(j)
 					blockerRemaining = &rem
 				}

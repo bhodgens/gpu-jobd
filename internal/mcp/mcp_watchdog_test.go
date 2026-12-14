@@ -30,8 +30,8 @@ func TestToolsListCountEighteen(t *testing.T) {
 	if err := json.Unmarshal(line, &resp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(resp.Result.Tools) != 19 {
-		t.Fatalf("want 19 tools, got %d", len(resp.Result.Tools))
+	if len(resp.Result.Tools) != 21 {
+		t.Fatalf("want 21 tools, got %d", len(resp.Result.Tools))
 	}
 	names := map[string]bool{}
 	for _, tl := range resp.Result.Tools {

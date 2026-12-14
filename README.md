@@ -24,40 +24,74 @@ what. gpu-jobd is the ownership truth:
   free on one gpu; only candidate gpu0 on the target host has 3400MB
   (foreign pid 31337 holds 33GB)")
 
-## Architecture
+## Interfaces
 
-One binary, two roles:
+Every capability is reachable three ways - CLI, HTTP, and MCP - over the
+same broker API.
 
-- `jobd serve` - the broker. Holds all state in SQLite (WAL mode), runs
-  the scheduling loop, and drives remote hosts over SSH: probes GPU
-  inventory (nvidia-smi / rocm-smi / sysctl), launches jobs detached
-  (survives broker restarts), polls completion via done-marker files, and
-  streams logs. No daemon is installed on target hosts - key-based SSH
-  access is the only requirement. NVIDIA, AMD ROCm, and CPU-pool-only
-  hosts are supported; hosts are hardware-agnostic (requirements are
-  declared as GPU count, VRAM, tags - never hostnames).
-- Everything else - `jobd submit`, `status`, `list`, `estimate`, `why`,
-  `logs`, `cancel`, `move`, `lease`, `fence`, ... - is a thin client over
-  the broker's HTTP API (`JOBD_URL`).
+**CLI verbs** (`jobd <verb>`, thin clients over `JOBD_URL` except `serve`
+and `mcp`):
 
-Agents talk to the same API through an MCP server (`jobd mcp`, stdio
-JSON-RPC) exposing 19 tools: job_submit, job_status, job_wait, job_list,
-job_estimate, job_cancel, job_move, job_logs, job_why_not_scheduled,
-job_beat, hosts, devices, device_config, lease_acquire, lease_release,
-lease_renew, fence_set, fence_clear, events.
+- `submit` - queue a job (`--queue --gpus --vram --mem --cpus --tags
+  --host-pin --est --deadline --stall-after --not-before --after
+  --may-preempt --priority --notify --cleanup-orphans --foreign-policy
+  --fit-margin`)
+- `status <id>` / `list` - job state, queue view
+- `estimate <id>` - queue position + projected start
+- `cancel <id>` / `move <id> --position N` / `beat <id>` / `logs <id>` /
+  `why <id>`
+- `hosts` (add/list/probe/...), `devices`, `device <ext_id>` (+ config),
+- `lease acquire|release|renew|list`, `fence set|clear|list`
+- `serve` - run the broker; `mcp` - run the MCP stdio server
 
-## Watchdog and foreign-work protection
+**MCP server** (`jobd mcp`, stdio JSON-RPC) exposes 21 tools:
+job_submit, job_status, job_wait, job_list, job_estimate, job_cancel,
+job_move, job_logs, job_why_not_scheduled, job_beat, hosts, devices,
+device_config, lease_acquire, lease_release, lease_renew, lease_list,
+fence_set, fence_clear, fence_list, events.
+
+**Web UI** - open the broker root (`http://broker:7677/`) in a browser:
+device tabs grouped by host with VRAM bars and state dots, per-card
+queues (running/admitted + backlog with live position badges), submit
+dialog (including the foreign-policy picker), cancel / move / beat /
+logs-tail / detail-timeline / why per job, a hosts panel with
+register-and-probe, Fences and Leases panels listing everything the
+broker knows (clear/release/renew inline), and per-device config + fence
+management. Login is `admin`/`admin` by default, overridden via
+`JOBD_WEB_USER` / `JOBD_WEB_PASS`. The UI talks to the broker through an
+auth-gated proxy under `/web/api/*`; the raw `/v1/*` API stays open so
+CLI and MCP clients need no session cookies.
+
+**HTTP API** - `POST/GET /v1/jobs`, `GET /v1/jobs/{id}`,
+`/estimate`, `/why`, `/logs`, `POST .../cancel|move|beat`, `GET /v1/hosts`,
+`POST /v1/hosts`, `GET /v1/devices`, `POST /v1/devices/{ext_id}/config`,
+`POST /v1/leases` + `/releases/{id}/release|renew`, `GET /v1/leases`,
+`POST /v1/fences`, `GET /v1/fences`, `POST /v1/fences/{id}/clear`,
+`GET /v1/events` - snake_case JSON, details in docs/api.md.
+
+## Watchdog, foreign work, and sharing policies
 
 - Every job can carry `--deadline` (hard cap: TERM, then KILL after the
   grace window; job -> `timed_out`) and `--stall-after` (kill when the
   job stops beating: `jobd beat <id>` or `POST /v1/jobs/{id}/beat`).
 - Leases can carry `--expires-in`: dead holders self-release at TTL.
 - Probes report unmanaged compute processes per card
-  (`nvidia-smi --query-compute-apps`, `rocm-smi --showpids`). The
-  scheduler REFUSES to place work on a card occupied by foreign
-  processes (`jobd why` answers `foreign_work` with the PID summary)
-  unless the job sets `--allow-foreign`. Long-running servers that must
-  share a card should take an `interruptible` lease.
+  (`nvidia-smi --query-compute-apps`, `rocm-smi --showpids`). Each job
+  carries a `foreign_policy` choosing how the scheduler treats cards
+  occupied by foreign processes:
+  - `block` (default): never place on a foreign-occupied card; `jobd why`
+    answers `foreign_work` with the PID summary.
+  - `fit`: the card may still host the job despite foreign occupancy if
+    the live probe shows `vram_free - fit_margin_mb >= vram_each_mb`
+    (`--fit-margin 2g`, default 2048 MB; CPU pools unaffected;
+    `max_concurrent` and leases still enforced). A stale or unknown
+    probe fails safe to `probe_stale`; a fresh-but-insufficient card
+    reports `foreign_fit` with the numbers.
+  - `ignore`: skip the foreign check entirely (what the legacy
+    `--allow-foreign` boolean maps to; that field is still accepted for
+    API compat, explicit `foreign_policy` wins).
+  Long-running servers that must share a card should still take an
+  `interruptible` lease.
 - Occupancy verdicts carry the age of the probe that produced them: when
   a card's probe data goes stale (failed probe, or older than the
   staleness threshold), the scheduler refuses with `probe_stale` instead
@@ -86,6 +120,9 @@ go build -o jobd ./cmd/jobd
 
 # start the broker (any one host)
 GPUJOBD_TRANSPORT=ssh ./jobd serve --addr 0.0.0.0:7677 --db ~/.gpu-jobd/state.db
+
+# open the dashboard: http://broker:7677/ in a browser (admin/admin by
+# default; set JOBD_WEB_USER / JOBD_WEB_PASS to change)
 
 # register hosts (from anywhere that can reach the broker)
 export JOBD_URL=http://broker-host:7677
@@ -123,7 +160,7 @@ Agents (MCP client config):
 
 - docs/data-model.md - hosts, devices, jobs, leases, events, queue
   semantics, fences, ETA
-- docs/api.md - the 16 verbs across HTTP, CLI, and MCP
+- docs/api.md - the verbs across HTTP, CLI, and MCP
 - docs/transport.md - SSH-only execution: probe, launch, poll, signal,
   and the race conditions it handles
 

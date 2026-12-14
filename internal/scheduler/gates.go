@@ -127,6 +127,16 @@ func (s *Scheduler) fitRefusalDetail(f *fleet, j *store.Job, out fitOutcome, rea
 		// probe data is stale/unknown — fail-safe refusal, explicitly
 		// labeled with the age instead of a silent foreign_work block.
 		return s.probeStaleDetail(req, out)
+	case reason == "foreign_fit":
+		// Migration 007 policy=fit: fresh verdict, but live free minus the
+		// job's margin is short. Contract detail template.
+		sum := out.foreignFitSum
+		if sum == "" {
+			sum = "none recorded"
+		}
+		return fmt.Sprintf("%s: candidate %s: needs %dMB + margin %dMB, live free %dMB (foreign pids: %s)",
+			req, out.foreignFitExt, j.Req.VRAMEachMB, jobFitMargin(j),
+			out.foreignFitFree, sum)
 	case viable < need:
 		return fmt.Sprintf("%s: only %d fitting gpu slot(s) found (best %s has %dMB free)",
 			req, viable, bestExt, bestFree)
@@ -285,10 +295,19 @@ func (s *Scheduler) viableCandidate(f *fleet, j *store.Job, extID string) bool {
 				continue
 			}
 			// A foreign-occupied device is not a plausible landing spot
-			// either (unless the job opts in): revoking the lease over it
-			// would not make the job schedulable.
-			if d.ForeignOccupied && !j.Req.AllowForeign {
-				continue
+			// either (unless the job's policy admits it): revoking the
+			// lease over it would not make the job schedulable.
+			if f.foreign[d.ExtID] != "" || d.ForeignOccupied {
+				switch jobForeignPolicy(j) {
+				case "ignore":
+					// foreign occupancy skipped
+				case "fit":
+					if !f.fitAccepts(d, j) {
+						continue
+					}
+				default: // block
+					continue
+				}
 			}
 			if d.VRAMFreeMB == nil || *d.VRAMFreeMB >= j.Req.VRAMEachMB {
 				return true
@@ -389,8 +408,9 @@ func (s *Scheduler) Estimate(jobID int64) (Estimate, error) {
 
 // WhyNotScheduled returns the last recorded refusal reason for jobID: one
 // of the stable documented strings ("no_fit", "fenced", "not_before",
-// "depends_on", "blocked_by_lease", "foreign_work", "probe_stale"), or ""
-// when the job has no recorded refusal (admitted since, or never evaluated).
+// "depends_on", "blocked_by_lease", "foreign_work", "probe_stale",
+// "foreign_fit"), or "" when the job has no recorded refusal (admitted
+// since, or never evaluated).
 func (s *Scheduler) WhyNotScheduled(jobID int64) (string, error) {
 	return s.why[jobID], nil
 }

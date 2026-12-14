@@ -44,7 +44,10 @@ threshold). Once the data goes stale, the scheduler refuses new jobs on
 that card with reason `probe_stale` (age in the detail) instead of
 letting a stale `foreign_work` mark block admission indefinitely - a
 fail-safe refusal that is explicitly labeled, never a silent
-`foreign_work` block forever.
+`foreign_work` block forever. Staleness refuses fail-safe under every
+`foreign_policy` except `ignore`, which skips the check entirely.
+Estimate/backfill treat fit-admitted jobs normally: foreign occupancy is
+already netted out of `vram_free_mb` by the probe.
 
 ### job
 
@@ -53,7 +56,9 @@ fail-safe refusal that is explicitly labeled, never a silent
 | id | broker-assigned, monotonic |
 | idempotency_key | client-supplied; duplicate submits return the original job |
 | queue | resource selector (see selection below) |
-| requirements | gpus, vram_each_mb, mem_mb, cpus, tags, host pin |
+| requirements | gpus, vram_each_mb, mem_mb, cpus, tags, host pin (legacy `allow_foreign` still accepted on the wire; see foreign_policy) |
+| foreign_policy | `block` (default), `fit`, `ignore` (migration 007): how fresh foreign compute occupancy on a card gates admission. block: refuse (`foreign_work`). fit: admit when live `vram_free_mb - fit_margin_mb >= vram_each_mb` and the probe is fresh (stale/unknown still refuses `probe_stale`; insufficient headroom refuses `foreign_fit`); leases and `max_concurrent` still bind. ignore: skip the foreign check (what legacy `allow_foreign=true` maps to). Legacy mapping at CREATE time: `allow_foreign=true` => `ignore` when the request has no `foreign_policy`; an explicit policy wins when both are provided |
+| fit_margin_mb | safety margin (MB, default 2048) subtracted from live free VRAM by policy `fit` |
 | command | argv or shell string to run via transport |
 | submitter | agent session id or user name |
 | priority | class; sets initial queue position only |
@@ -104,6 +109,10 @@ standalone primitive (an inference-server slot is a lease with tag
 | acquired_at, released_at | |
 | state | held, released, revoked, expired |
 
+`GET /v1/leases` (migration 007 era route) lists ALL states - including
+terminal rows - so the SPA/CLI can manage externally-created leases;
+`?state=` narrows to one state.
+
 ### event
 
 Append-only audit log. Replaces the manual GPU-ownership log file.
@@ -115,6 +124,11 @@ Append-only audit log. Replaces the manual GPU-ownership log file.
 | preempt_requested, lease_revoked | interruptible-hold handoff |
 | probe_result | device inventory change, foreign process seen/cleared |
 | store_decision | why a job did or did not schedule (feeds `why` queries) |
+
+Fences are likewise listable: `GET /v1/fences` returns every row
+(active + cleared/expired history, `state` column distinguishes them;
+`?state=active|cleared` filters). `jobd fence list` / MCP `fence_list`
+read the same route.
 
 ## Queue semantics
 

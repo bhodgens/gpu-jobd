@@ -141,6 +141,33 @@ func (s *sqliteStore) ActiveLeases() ([]Lease, error) {
 	return out, rows.Err()
 }
 
+// ListLeases returns leases filtered by state (” = wildcard: held,
+// released, revoked, expired — the full history the lease list route and
+// SPA panel render). Id order, matching ActiveLeases.
+func (s *sqliteStore) ListLeases(state string) ([]Lease, error) {
+	q := `SELECT ` + leaseCols + ` FROM lease`
+	args := []any{}
+	if state != "" {
+		q += ` WHERE state = ?`
+		args = append(args, state)
+	}
+	q += ` ORDER BY id`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: ListLeases: %w", err)
+	}
+	defer rows.Close()
+	var out []Lease
+	for rows.Next() {
+		l, err := scanLease(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: ListLeases scan: %w", err)
+		}
+		out = append(out, *l)
+	}
+	return out, rows.Err()
+}
+
 // ---------------------------------------------------------------- fence
 
 const fenceCols = `id, device_ids, reason, actor, created_at, until, cleared_at, state`
@@ -301,6 +328,33 @@ func (s *sqliteStore) ActiveFences() ([]Fence, error) {
 		f, err := scanFence(rows)
 		if err != nil {
 			return nil, fmt.Errorf("store: ActiveFences scan: %w", err)
+		}
+		out = append(out, *f)
+	}
+	return out, rows.Err()
+}
+
+// AllFences returns fences filtered by state (” = wildcard: active and
+// cleared — the full history the fence list route and SPA panel render).
+// Id order, matching ActiveFences.
+func (s *sqliteStore) AllFences(state string) ([]Fence, error) {
+	q := `SELECT ` + fenceCols + ` FROM fence`
+	args := []any{}
+	if state != "" {
+		q += ` WHERE state = ?`
+		args = append(args, state)
+	}
+	q += ` ORDER BY id`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: AllFences: %w", err)
+	}
+	defer rows.Close()
+	var out []Fence
+	for rows.Next() {
+		f, err := scanFence(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: AllFences scan: %w", err)
 		}
 		out = append(out, *f)
 	}

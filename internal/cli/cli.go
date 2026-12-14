@@ -365,7 +365,9 @@ func cmdSubmit(argv []string) int {
 	est := fs.String("est", "", "estimated duration (45m | 2700s | 2h)")
 	deadline := fs.String("deadline", "", "hard runtime limit (45m | 2700s | 2h); past it the watchdog TERM/KILLs the job")
 	stallAfter := fs.String("stall-after", "", "stall threshold (45m | 2700s | 2h); no beat within it -> watchdog TERM/KILL")
-	allowForeign := fs.Bool("allow-foreign", false, "admit on devices with foreign compute occupancy")
+	allowForeign := fs.Bool("allow-foreign", false, "legacy: admit on devices with foreign compute occupancy (maps to --foreign-policy ignore)")
+	foreignPolicy := fs.String("foreign-policy", "", "foreign occupancy policy: block (default) | fit (share with vram headroom + margin) | ignore")
+	fitMargin := fs.String("fit-margin", "", "policy=fit safety margin in MB below live free (16g | 2048m; default 2048)")
 	notBefore := fs.String("not-before", "", "start gate: HH:MM local next occurrence | RFC3339 | unix")
 	after := fs.String("after", "", "run after job id completes")
 	mayPreempt := fs.String("may-preempt", "", "comma-separated preemptable tags")
@@ -436,6 +438,22 @@ func cmdSubmit(argv []string) int {
 		}
 		deps = &id
 	}
+	// foreign occupancy policy (migration 007): validated client-side so a
+	// typo fails before the HTTP round-trip; omitted from the body when
+	// unset so the server's legacy allow_foreign mapping still applies.
+	if *foreignPolicy != "" && *foreignPolicy != "block" && *foreignPolicy != "fit" && *foreignPolicy != "ignore" {
+		fmt.Fprintf(os.Stdout, "jobd submit: bad --foreign-policy %q (want block|fit|ignore)\n", *foreignPolicy)
+		return exitUse
+	}
+	var fitMarginMB int64
+	if *fitMargin != "" {
+		mb, err := parseVRAM(*fitMargin)
+		if err != nil {
+			fmt.Fprintf(os.Stdout, "jobd submit: bad --fit-margin %v\n", err)
+			return exitUse
+		}
+		fitMarginMB = mb
+	}
 
 	body := map[string]any{
 		"idempotency_key": *idem,
@@ -460,6 +478,12 @@ func cmdSubmit(argv []string) int {
 		"submitter":        *submitter,
 		"notify_url":       *notify,
 		"cleanup_orphans":  *cleanupOrphans,
+	}
+	if *foreignPolicy != "" {
+		body["foreign_policy"] = *foreignPolicy
+	}
+	if fitMarginMB > 0 {
+		body["fit_margin_mb"] = fitMarginMB
 	}
 	b, err := json.Marshal(body)
 	if err != nil {
@@ -982,6 +1006,43 @@ func cmdLease(argv []string) int {
 		_ = json.Unmarshal(resp, &m)
 		fmt.Fprintf(os.Stdout, "lease %v acquired\n", m["id"])
 		return exitOK
+	case "list":
+		fs := newFlagSet("lease list")
+		jf := jsonFlag(fs)
+		state := fs.String("state", "", "filter by lease state (held|released|revoked|expired); empty = all states")
+		if _, err := parseArgs(fs, rest); err != nil {
+			return exitUse
+		}
+		q := ""
+		if *state != "" {
+			q = "?state=" + url.QueryEscape(*state)
+		}
+		resp, code := call("GET", "/v1/leases"+q, nil, *jf)
+		if code != exitOK {
+			return code
+		}
+		if *jf {
+			return exitOK
+		}
+		var items []map[string]any
+		if err := json.Unmarshal(resp, &items); err != nil {
+			fmt.Fprintf(os.Stdout, "jobd lease list: decode response: %v\n", err)
+			return exitUse
+		}
+		rows := make([][]string, 0, len(items))
+		for _, l := range items {
+			rows = append(rows, []string{
+				fmt.Sprint(l["id"]), fmt.Sprint(l["holder"]),
+				strings.Join(toStrings(l["device_ids"]), ","),
+				strings.Join(toStrings(l["tags"]), ","),
+				prettyTime(asInt64(l["acquired_at"])),
+				prettyTime(asInt64(l["released_at"])),
+				prettyTime(asInt64(l["expires_at"])),
+				fmt.Sprint(l["state"]),
+			})
+		}
+		table([]string{"ID", "HOLDER", "DEVICES", "TAGS", "ACQUIRED", "RELEASED", "EXPIRES", "STATE"}, rows)
+		return exitOK
 	case "release", "renew":
 		fs := newFlagSet("lease " + sub)
 		jf := jsonFlag(fs)
@@ -1006,7 +1067,7 @@ func cmdLease(argv []string) int {
 		fmt.Fprintf(os.Stdout, "lease %v state=%v\n", m["id"], m["state"])
 		return exitOK
 	default:
-		fmt.Fprintln(os.Stdout, "usage: jobd lease acquire|release|renew [flags]")
+		fmt.Fprintln(os.Stdout, "usage: jobd lease acquire|release|renew|list [flags]")
 		return exitUse
 	}
 }
@@ -1037,6 +1098,45 @@ func cmdFence(argv []string) int {
 		fmt.Fprintf(os.Stdout, "fence %v state=%v\n", m["id"], m["state"])
 		return exitOK
 	}
+	if len(argv) > 0 && argv[0] == "list" {
+		fs := newFlagSet("fence list")
+		jf := jsonFlag(fs)
+		state := fs.String("state", "", "filter by fence state (active|cleared); empty = all states")
+		if _, err := parseArgs(fs, argv[1:]); err != nil {
+			return exitUse
+		}
+		q := ""
+		if *state != "" {
+			q = "?state=" + url.QueryEscape(*state)
+		}
+		resp, code := call("GET", "/v1/fences"+q, nil, *jf)
+		if code != exitOK {
+			return code
+		}
+		if *jf {
+			return exitOK
+		}
+		var items []map[string]any
+		if err := json.Unmarshal(resp, &items); err != nil {
+			fmt.Fprintf(os.Stdout, "jobd fence list: decode response: %v\n", err)
+			return exitUse
+		}
+		rows := make([][]string, 0, len(items))
+		for _, f := range items {
+			rows = append(rows, []string{
+				fmt.Sprint(f["id"]),
+				strings.Join(toStrings(f["device_ids"]), ","),
+				fmt.Sprint(f["reason"]),
+				fmt.Sprint(f["actor"]),
+				prettyTime(asInt64(f["created_at"])),
+				prettyTime(asInt64(f["until"])),
+				prettyTime(asInt64(f["cleared_at"])),
+				fmt.Sprint(f["state"]),
+			})
+		}
+		table([]string{"ID", "DEVICES", "REASON", "ACTOR", "CREATED", "UNTIL", "CLEARED", "STATE"}, rows)
+		return exitOK
+	}
 
 	fs := newFlagSet("fence")
 	jf := jsonFlag(fs)
@@ -1048,7 +1148,7 @@ func cmdFence(argv []string) int {
 		return exitUse
 	}
 	if len(devices) == 0 {
-		fmt.Fprintln(os.Stdout, "usage: jobd fence <device...> --reason TEXT [--until ...] [--json] | fence clear <id>")
+		fmt.Fprintln(os.Stdout, "usage: jobd fence <device...> --reason TEXT [--until ...] [--json] | fence clear <id> | fence list")
 		return exitUse
 	}
 	var untilS *int64

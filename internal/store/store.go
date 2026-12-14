@@ -54,7 +54,7 @@ type Requirements struct {
 	CPUs         int
 	Tags         []string
 	HostPin      string // "" = any host
-	AllowForeign bool   `json:"allow_foreign,omitempty"` // opt in to devices with foreign occupancy (wire name per docs/data-model.md migration-002 note)
+	AllowForeign bool   `json:"allow_foreign,omitempty"` // legacy opt in to devices with foreign occupancy (wire name per docs/data-model.md migration-002 note); store.CreateJob maps it to foreign_policy 'ignore' when the job carries no explicit policy (migration 007)
 }
 
 type Job struct {
@@ -74,6 +74,8 @@ type Job struct {
 	NotifyURL             string // webhook target for terminal state ('' = none, migration 005)
 	NotifyState           string // none|pending|sent|failed (migration 005)
 	CleanupOrphans        bool   // post-exit process-group cleanup (migration 006)
+	ForeignPolicy         string // block|fit|ignore — foreign occupancy policy (migration 007)
+	FitMarginMB           int64  // policy=fit: MB required below live vram_free_mb (migration 007)
 	State                 string // queued|admitted|running|done|failed|canceled|preempted|timed_out
 	HostID                *int64
 	DeviceIDs             []string
@@ -133,12 +135,14 @@ type Store interface {
 	CreateLease(l Lease) (int64, error)
 	ReleaseLease(id int64, to string, ts int64) error // released|revoked|expired
 	ActiveLeases() ([]Lease, error)
-	Beat(jobID int64, ts int64) error // record a progress heartbeat
+	ListLeases(state string) ([]Lease, error) // '' = all states incl. terminal (lease list route)
+	Beat(jobID int64, ts int64) error         // record a progress heartbeat
 	SetLeaseExpiry(leaseID int64, expiresAt int64) error
 	ExpireLeases(now int64) ([]int64, error) // held AND expires_at < now -> expired, returns ids
 	SetFence(f Fence) (int64, error)
 	ClearFence(id int64, ts int64) error
 	ActiveFences() ([]Fence, error)
+	AllFences(state string) ([]Fence, error) // '' = all states incl. cleared (fence list route)
 	ExpireFences(now int64) ([]int64, error) // active AND until < now -> cleared (+fence_cleared event), returns ids
 	AddEvent(e Event) error
 	EventsFor(entityType string, entityID int64) ([]Event, error)

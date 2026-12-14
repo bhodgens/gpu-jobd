@@ -173,6 +173,7 @@ td.acts button { margin-right: 3px; }
 .frow { display: flex; flex-direction: column; gap: 3px; margin-bottom: 4px; }
 .frow.checks { flex-direction: row; gap: 16px; align-items: center; }
 .flab { color: var(--dim); font-size: 11px; }
+.fhint { color: var(--dim); font-size: 10px; font-style: italic; }
 .fwarn { display: none; color: var(--amber); font-size: 11px; }
 .fwarn.on { display: block; }
 .chk { display: flex; gap: 5px; align-items: center; font-size: 12px; }
@@ -200,6 +201,10 @@ td.acts button { margin-right: 3px; }
 .why-detail { background: #0a0d12; border: 1px solid var(--border); border-radius: 6px; padding: 8px; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; }
 
 /* leases & fences */
+.dev-notice {
+  background: #241c0e; border: 1px solid #4d3b12; color: var(--amber);
+  border-radius: 6px; padding: 5px 10px; margin-bottom: 8px; font-size: 12px;
+}
 .lease-row, .fence-row {
   display: flex; gap: 10px; align-items: center;
   background: var(--panel2); border: 1px solid var(--border); border-radius: 6px;

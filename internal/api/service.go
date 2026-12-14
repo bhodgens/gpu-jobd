@@ -61,6 +61,12 @@ func NewService(st store.Store, sched *scheduler.Scheduler) *Service {
 }
 
 // SubmitRequest is the POST /v1/jobs body (docs/api.md, snake_case).
+// foreign_policy ('block'|'fit'|'ignore', migration 007) supersedes the
+// legacy requirements.allow_foreign boolean, which stays accepted for API
+// compat: allow_foreign=true maps to 'ignore' when foreign_policy is
+// absent; an explicit foreign_policy wins when both are provided.
+// fit_margin_mb (policy=fit safety margin, default 2048) may be set
+// top-level or inside requirements (top-level wins).
 type SubmitRequest struct {
 	IdempotencyKey string             `json:"idempotency_key"`
 	Queue          string             `json:"queue"`
@@ -77,6 +83,8 @@ type SubmitRequest struct {
 	Submitter      string             `json:"submitter"`
 	NotifyURL      string             `json:"notify_url,omitempty"`      // webhook POSTed on terminal state (migration 005)
 	CleanupOrphans bool               `json:"cleanup_orphans,omitempty"` // TERM/KILL the job's process group after exit (migration 006)
+	ForeignPolicy  string             `json:"foreign_policy,omitempty"`  // block|fit|ignore (migration 007)
+	FitMarginMB    *int64             `json:"fit_margin_mb,omitempty"`   // policy=fit margin MB; nil -> default 2048
 }
 
 // JobView is a job record plus its event log. The embedded Job carries
@@ -158,6 +166,8 @@ func (v JobView) MarshalJSON() ([]byte, error) {
 	m["notify_url"] = v.NotifyURL
 	m["notify_state"] = v.NotifyState
 	m["cleanup_orphans"] = v.CleanupOrphans
+	m["foreign_policy"] = v.ForeignPolicy
+	m["fit_margin_mb"] = v.FitMarginMB
 	m["may_preempt_tags"] = v.MayPreemptTags
 	if len(v.MayPreemptTags) == 0 {
 		m["may_preempt_tags"] = []string{}
@@ -183,6 +193,18 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 	if err := validateNotifyURL(req.NotifyURL); err != nil {
 		return JobView{}, false, err
 	}
+	// Foreign occupancy policy (migration 007): validate the enum before
+	// anything is written (bad value -> error, 400 at the HTTP layer). An
+	// explicit policy wins over the legacy allow_foreign bool; when absent,
+	// store.CreateJob applies the legacy mapping (allow_foreign -> ignore).
+	switch req.ForeignPolicy {
+	case "", "block", "fit", "ignore":
+	default:
+		return JobView{}, false, fmt.Errorf("foreign_policy must be one of block|fit|ignore, got %q", req.ForeignPolicy)
+	}
+	if req.FitMarginMB != nil && *req.FitMarginMB < 0 {
+		return JobView{}, false, fmt.Errorf("fit_margin_mb must be >= 0")
+	}
 	if req.Queue == "" {
 		req.Queue = "gpu"
 	}
@@ -190,7 +212,7 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 		req.Requirements.HostPin = req.HostPin
 	}
 	now := time.Now().UTC().Unix()
-	id, err := s.St.CreateJob(store.Job{
+	job := store.Job{
 		IdempotencyKey: req.IdempotencyKey,
 		Queue:          req.Queue,
 		Req:            req.Requirements,
@@ -205,10 +227,18 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 		Submitter:      req.Submitter,
 		NotifyURL:      req.NotifyURL,
 		CleanupOrphans: req.CleanupOrphans,
+		ForeignPolicy:  req.ForeignPolicy,
 		State:          "queued",
 		QueuedAt:       now,
 		CreatedAt:      now,
-	})
+	}
+	// Top-level fields win; server.go's decoder already folds a
+	// requirements-level foreign_policy/fit_margin_mb into the request
+	// when the top-level copy is absent (the SPA echoes both positions).
+	if req.FitMarginMB != nil {
+		job.FitMarginMB = *req.FitMarginMB
+	}
+	id, err := s.St.CreateJob(job)
 	if err != nil {
 		return JobView{}, false, fmt.Errorf("api: SubmitJob: %w", err)
 	}
@@ -473,6 +503,17 @@ func (s *Service) DeviceConfig(extID string, maxConcurrent int, tags []string, a
 
 // ---------------------------------------------------------------- leases
 
+// Leases lists lease rows for the GET /v1/leases route. state "" returns
+// ALL states (held|released|revoked|expired — the contract: the UI filters
+// client-side); a non-empty state filters to that state.
+func (s *Service) Leases(state string) ([]store.Lease, error) {
+	leases, err := s.St.ListLeases(state)
+	if err != nil {
+		return nil, fmt.Errorf("api: Leases: %w", err)
+	}
+	return leases, nil
+}
+
 // AcquireLease creates a held lease and returns its id. expiresInSeconds
 // (optional) stamps a TTL on the lease via SetLeaseExpiry; nil = no TTL.
 func (s *Service) AcquireLease(holder string, deviceIDs, tags []string, expiresInSeconds *int64) (int64, error) {
@@ -563,6 +604,17 @@ func (s *Service) SetFence(deviceIDs []string, reason, actor string, until *int6
 // ClearFence lifts the fence with the given id (409-mapped when inactive).
 func (s *Service) ClearFence(id int64) error {
 	return s.St.ClearFence(id, time.Now().UTC().Unix())
+}
+
+// Fences lists fence rows for the GET /v1/fences route. state "" returns
+// ALL rows (active + cleared history; the UI filters client-side); a
+// non-empty state ("active"/"cleared") filters to that state.
+func (s *Service) Fences(state string) ([]store.Fence, error) {
+	fences, err := s.St.AllFences(state)
+	if err != nil {
+		return nil, fmt.Errorf("api: Fences: %w", err)
+	}
+	return fences, nil
 }
 
 // ---------------------------------------------------------------- events

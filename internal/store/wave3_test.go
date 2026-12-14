@@ -66,8 +66,8 @@ func TestMigration003RebuildsEventTable(t *testing.T) {
 	if err := db2.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil {
 		t.Fatalf("read schema_version error = %v", err)
 	}
-	if version != "006" {
-		t.Fatalf("schema_version = %q, want %q (migration 005 applies over 004)", version, "006")
+	if version != "007" {
+		t.Fatalf("schema_version = %q, want %q (migration 005 applies over 004)", version, "007")
 	}
 	var n int
 	if err := db2.QueryRow(`SELECT COUNT(*) FROM event WHERE type = 'job_admitted' AND entity_id = 7`).Scan(&n); err != nil {

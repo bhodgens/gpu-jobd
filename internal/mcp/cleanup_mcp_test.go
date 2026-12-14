@@ -3,7 +3,8 @@ package mcp
 // cleanup_mcp_test.go covers brief K (mcp half): job_submit advertises
 // cleanup_orphans as a boolean schema property and passes the argument
 // through to POST /v1/jobs verbatim, like deadline_s. The tool count must
-// stay 19 (this adds no tool).
+// stay unchanged by this (this adds no tool; brief P later raised the
+// total to 21 with fence_list/lease_list).
 
 import (
 	"encoding/json"

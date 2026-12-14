@@ -156,16 +156,82 @@ const state = {
   timer: null,
   estimates: {},          // jobId -> {position}
   estInflight: new Set(),
-  // FENCE TRACKING LIMITATION: the frozen contract has no GET /v1/fences
-  // (list) route, only POST /v1/fences (set) and POST /v1/fences/{id}/clear
-  // (clear-by-id). So the SPA can only remember fence ids it created during
-  // THIS browser session; fences set elsewhere (CLI, another tab) show up via
-  // device.fenced but cannot be cleared from here without their id.
-  fenceIds: {},           // ext_id -> [{id, reason}]
-  // Leases: GET /v1/leases may 405 (per contract) — same session-only rule.
-  leaseIds: [],           // [{id, holder, expires_at}] acquired this session
-  panel: null,            // open overlay name: null | 'hosts' | 'leases'
+  // Server-side fence/lease lists (GET /v1/fences, GET /v1/leases — frozen
+  // contract). When the broker supports them, the panels render ALL fences and
+  // leases (including externally-created ones) with full management. When an
+  // old broker 404s the route, we fall back to the session-tracked lists below
+  // and toast a one-time note.
+  fences: [],             // server rows: [{id,device_ids,reason,actor,created_at,until,cleared_at,state}]
+  fencesFromServer: false,
+  fenceFallbackNoted: false,
+  fenceIds: {},           // fallback: ext_id -> [{id, reason}] created this session
+  leases: [],             // server rows: [{id,holder,device_ids,tags,acquired_at,released_at,expires_at,state}]
+  leasesFromServer: false,
+  leaseFallbackNoted: false,
+  leaseIds: [],           // fallback: [{id, holder, device_ids, expires_at}] acquired this session
+  panel: null,            // open overlay name: null | 'hosts' | 'leases' | 'fences'
 };
+
+// ---------------------------------------------------------------------------
+// fence/lease server fetch with 404 fallback to session tracking
+// ---------------------------------------------------------------------------
+async function fetchServerFences() {
+  try {
+    const f = await api("/v1/fences");
+    if (Array.isArray(f)) {
+      state.fences = f;
+      state.fencesFromServer = true;
+      refreshPanelQuiet();
+      return;
+    }
+    state.fencesFromServer = false;
+  } catch (e) {
+    state.fencesFromServer = false;
+  }
+  if (!state.fenceFallbackNoted && state.panel === "fences") {
+    state.fenceFallbackNoted = true;
+    toast("GET /v1/fences unsupported by this broker — showing only fences created in this browser session", "info");
+  }
+}
+async function fetchServerLeases() {
+  try {
+    const l = await api("/v1/leases");
+    if (Array.isArray(l)) {
+      state.leases = l;
+      state.leasesFromServer = true;
+      refreshPanelQuiet();
+      return;
+    }
+    state.leasesFromServer = false;
+  } catch (e) {
+    state.leasesFromServer = false;
+  }
+  if (!state.leaseFallbackNoted && state.panel === "leases") {
+    state.leaseFallbackNoted = true;
+    toast("GET /v1/leases unsupported by this broker — showing only leases acquired in this browser session", "info");
+  }
+}
+// flat fence rows for this device: server list when available, else session list
+function fencesForDevice(ext) {
+  if (state.fencesFromServer) return state.fences.filter(f => (f.device_ids || []).includes(ext));
+  const rows = [];
+  for (const fr of (state.fenceIds[ext] || [])) {
+    rows.push({ id: fr.id, device_ids: [ext], reason: fr.reason, state: "active", session_only: true });
+  }
+  return rows;
+}
+function sessionLeaseRows() {
+  if (state.leasesFromServer) return state.leases;
+  return state.leaseIds.map(l => ({
+    id: l.id, holder: l.holder, device_ids: l.device_ids,
+    expires_at: l.expires_at, state: "held", session_only: true,
+  }));
+}
+function isFenceActive(f) {
+  if (f.cleared_at) return false;
+  const s = f.state || "active";
+  return s === "active";
+}
 
 function deviceByExt(ext) { return state.devices.find(d => d.ext_id === ext) || null; }
 function hostName(hostId) {
@@ -187,6 +253,10 @@ async function refreshAll(quiet) {
     state.devices = Array.isArray(devs) ? devs : [];
     state.jobs = Array.isArray(jobs) ? jobs : [];
     state.hosts = Array.isArray(hosts) ? hosts : [];
+    // fence/lease server lists (404 on an old broker -> keep session lists;
+    // fetchServer* swallow the error and only toast when a panel is open)
+    fetchServerFences();
+    fetchServerLeases();
     // an ext_id in the hash that no longer exists falls back to all-jobs
     if (state.selectedExt && !deviceByExt(state.selectedExt)) setSelected(null, true);
     renderSidebar();
@@ -282,7 +352,7 @@ function readHash() {
 window.addEventListener("hashchange", () => { readHash(); renderSidebar(); renderPanel(); });
 
 // ---------------------------------------------------------------------------
-// panel routing: all-jobs | device queue | hosts | leases
+// panel routing: all-jobs | device queue | hosts | leases | fences
 // ---------------------------------------------------------------------------
 const panelEl = () => $("#panel");
 function openPanel(name) {
@@ -291,12 +361,17 @@ function openPanel(name) {
   location.hash = "#all";
   renderSidebar();
   renderPanel();
+  // refresh the server list for the panel we just opened (so the fallback
+  // toast note fires immediately if the broker lacks the route)
+  if (name === "fences") fetchServerFences();
+  if (name === "leases") fetchServerLeases();
 }
 function renderPanel() {
   const root = panelEl();
   root.textContent = "";
   if (state.panel === "hosts") return renderHostsPanel(root);
   if (state.panel === "leases") return renderLeasesPanel(root);
+  if (state.panel === "fences") return renderFencesPanel(root);
   if (state.selectedExt) return renderDeviceQueue(root, state.selectedExt);
   return renderAllJobs(root);
 }
@@ -421,6 +496,14 @@ function renderDeviceQueue(root, ext) {
     h("button", { cls: "mini", text: "Configure / Fence", on: { click: () => openDeviceConfigModal(ext) } }),
   ]);
   root.appendChild(head);
+
+  // policy-relevant probe data (what block/fit decisions key off in the broker)
+  if (dev && (dev.foreign_occupied || dev.foreign_pids || dev.probe_stale)) {
+    const bits = [];
+    if (dev.foreign_occupied) bits.push("foreign occupancy: " + (dev.foreign_pids || "pids unknown"));
+    if (dev.probe_stale) bits.push("probe STALE — fit policy will refuse until a fresh probe lands");
+    if (bits.length) root.appendChild(h("div", { cls: "dev-notice", text: bits.join(" · ") }));
+  }
 
   if (!dev) {
     root.appendChild(h("div", { cls: "empty", text: "device not found (it may have been removed)" }));
@@ -667,10 +750,31 @@ function openSubmitModal() {
   const prioWrap = h("label", { cls: "frow" }, [h("span", { cls: "flab", text: "priority" }), prio]);
   const preTags = f("preempt", "may_preempt_tags (csv)");
   const notify = f("notify", "notify_url");
-  const allowForeign = h("input", { attrs: { type: "checkbox", id: "sub-af" } });
+  // foreign-work policy (replaces the legacy allow_foreign checkbox; the
+  // backend still accepts the boolean for API compat, the SPA no longer sends it)
+  const policy = h("select", { cls: "fld" }, [
+    h("option", { attrs: { value: "block" }, text: "block — refuse cards with foreign processes (default)" }),
+    h("option", { attrs: { value: "fit" }, text: "fit — share a foreign-occupied card if live free VRAM minus margin fits" }),
+    h("option", { attrs: { value: "ignore" }, text: "ignore — skip the foreign check entirely" }),
+  ]);
+  policy.value = "block";
+  const policyHelp = h("div", { cls: "fhint" });
+  const POLICY_HELP = {
+    block: "Never placed on a card with unmanaged processes; waits until it is clean.",
+    fit: "May share a foreign-occupied card when vram_free − margin ≥ vram_each (fresh probe required).",
+    ignore: "Foreign occupancy is ignored — like the old allow_foreign.",
+  };
+  const updatePolicyHelp = () => { policyHelp.textContent = POLICY_HELP[policy.value]; };
+  policy.addEventListener("change", updatePolicyHelp);
+  updatePolicyHelp();
+  const policyWrap = h("label", { cls: "frow" }, [
+    h("span", { cls: "flab", text: "foreign_policy" }), policy, policyHelp,
+  ]);
+  const fitMargin = f("fit_margin", "fit_margin (MB, policy=fit)", "number");
+  fitMargin.input.value = "2048";
+  fitMargin.input.title = "headroom kept free beside foreign occupancy; used with policy=fit";
   const cleanup = h("input", { attrs: { type: "checkbox", id: "sub-co" } });
   const chkWrap = h("div", { cls: "frow checks" }, [
-    h("label", { cls: "chk" }, [allowForeign, h("span", { text: "allow_foreign" })]),
     h("label", { cls: "chk" }, [cleanup, h("span", { text: "cleanup_orphans" })]),
   ]);
 
@@ -692,7 +796,7 @@ function openSubmitModal() {
       queue.wrap, submitter.wrap, cmdWrap,
       gpus.wrap, vram.wrap, mem.wrap, cpus.wrap, tags.wrap, hostpin.wrap,
       est.wrap, deadline.wrap, stall.wrap, notBefore.wrap, depends.wrap, prioWrap,
-      preTags.wrap, notify.wrap, chkWrap,
+      preTags.wrap, notify.wrap, policyWrap, fitMargin.wrap, chkWrap,
     ]),
     errEl, btn,
   ]);
@@ -713,8 +817,13 @@ function openSubmitModal() {
         cpus: parseInt(cpus.input.value || "0", 10) || 0,
         tags: csv(tags.input.value),
         host_pin: hostpin.input.value.trim(),
-        allow_foreign: allowForeign.checked,
+        foreign_policy: policy.value,
+        fit_margin_mb: parseInt(fitMargin.input.value || "0", 10) || 0,
       },
+      // also echoed top-level: the contract documents them as job fields, and
+      // the lenient decoder ignores whichever position the server doesn't read
+      foreign_policy: policy.value,
+      fit_margin_mb: parseInt(fitMargin.input.value || "0", 10) || 0,
       priority: prio.value,
       cleanup_orphans: cleanup.checked,
     };
@@ -813,35 +922,48 @@ function renderHostsPanel(root) {
 }
 
 // ---------------------------------------------------------------------------
-// leases panel — GET may 405; manage ids acquired this session
+// leases panel — GET /v1/leases (server list); 404 -> session-tracked fallback
 // ---------------------------------------------------------------------------
 function renderLeasesPanel(root) {
   root.appendChild(h("div", { cls: "panel-head" }, [
     h("h2", { text: "Leases" }),
     h("span", { cls: "spacer" }),
+    h("button", { cls: "mini", text: "refresh", on: { click: () => fetchServerLeases() } }),
     h("button", { cls: "mini", text: "back", on: { click: () => { state.panel = null; renderSidebar(); renderPanel(); } } }),
   ]));
-  root.appendChild(h("div", { cls: "dim", text:
-    "GET /v1/leases may be unsupported (405) by the broker; only leases acquired in this browser session are listed, and they can be released/renewed by id." }));
+  if (!state.leasesFromServer) {
+    root.appendChild(h("div", { cls: "dim", text:
+      "GET /v1/leases unsupported by this broker; only leases acquired in this browser session are listed, and they can be released/renewed by id." }));
+  }
 
-  const list = h("div", { cls: "lease-list" });
-  if (state.leaseIds.length === 0) {
-    list.appendChild(h("div", { cls: "empty", text: "no leases acquired this session" }));
-  }
-  for (const l of state.leaseIds) {
-    list.appendChild(h("div", { cls: "lease-row" }, [
-      h("span", { cls: "mono", text: "lease #" + l.id }),
-      h("span", { cls: "dim", text: "holder " + l.holder }),
-      h("span", { cls: "dim", text: "devices " + (l.device_ids || []).join(", ") }),
-      h("span", { cls: "dim", text: l.expires_at ? "expires " + fmtTime(l.expires_at) : "no expiry" }),
-      h("button", { cls: "mini", text: "renew", on: { click: () => mutate("/v1/leases/" + l.id + "/renew", {}, "lease #" + l.id + " renewed") } }),
-      h("button", { cls: "mini danger", text: "release", on: { click: async () => {
-        const r = await mutate("/v1/leases/" + l.id + "/release", { actor: "web-ui" }, "lease #" + l.id + " released");
-        if (r) state.leaseIds = state.leaseIds.filter(x => x.id !== l.id);
-      } } }),
-    ]));
-  }
-  root.appendChild(list);
+  const rows = sessionLeaseRows();
+  const table = h("table", { cls: "jobs" }, [
+    h("thead", {}, [h("tr", {}, ["id", "holder", "devices", "tags", "acquired", "expires", "state", "actions"].map(t => h("th", { text: t })))]),
+    h("tbody", {}, rows.map(l => {
+      const acts = h("td", { cls: "acts" });
+      if (l.state === "held") {
+        acts.appendChild(h("button", { cls: "mini", text: "renew", on: { click: () => mutate("/v1/leases/" + l.id + "/renew", {}, "lease #" + l.id + " renewed") } }));
+        acts.appendChild(h("button", { cls: "mini danger", text: "release", on: { click: async () => {
+          const r = await mutate("/v1/leases/" + l.id + "/release", { actor: "web-ui" }, "lease #" + l.id + " released");
+          if (r) {
+            state.leaseIds = state.leaseIds.filter(x => x.id !== l.id);
+            fetchServerLeases();
+          }
+        } } }));
+      }
+      return h("tr", {}, [
+        h("td", { cls: "mono", text: "#" + l.id }),
+        h("td", { text: l.holder || "—" }),
+        h("td", { cls: "mono dim", text: (l.device_ids || []).join(", ") || "—" }),
+        h("td", { cls: "dim", text: (l.tags || []).join(", ") || "—" }),
+        h("td", { cls: "mono dim time", text: fmtTime(l.acquired_at) }),
+        h("td", { cls: "mono dim time", text: l.expires_at ? fmtTime(l.expires_at) : "no expiry" }),
+        h("td", {}, stateBadge(l.state || "held")),
+        acts,
+      ]);
+    })),
+  ]);
+  root.appendChild(rows.length ? table : h("div", { cls: "empty", text: "no leases" + (state.leasesFromServer ? "" : " acquired this session") }));
 
   const holder = h("input", { cls: "fld", attrs: { placeholder: "holder" } });
   const devSel = h("select", { cls: "fld" });
@@ -859,8 +981,10 @@ function renderLeasesPanel(root) {
     if (!window.confirm("Confirm operation:\n\n" + summary)) return;
     try {
       const r = await api("/v1/leases", { method: "POST", body });
+      // keep the session list warm for old brokers; the server refresh wins when available
       state.leaseIds.push({ id: r.id, holder: body.holder, device_ids: body.device_ids, expires_at: r.expires_at });
       toast("lease #" + r.id + " acquired", "ok");
+      await fetchServerLeases();
       renderPanel();
     } catch (e) {
       if (e.message !== "unauthorized") err.textContent = e.message;
@@ -877,6 +1001,97 @@ function renderLeasesPanel(root) {
 }
 
 // ---------------------------------------------------------------------------
+// fences panel — GET /v1/fences (server list); 404 -> session-tracked fallback
+// ---------------------------------------------------------------------------
+function renderFencesPanel(root) {
+  root.appendChild(h("div", { cls: "panel-head" }, [
+    h("h2", { text: "Fences" }),
+    h("span", { cls: "spacer" }),
+    h("button", { cls: "mini", text: "refresh", on: { click: () => fetchServerFences() } }),
+    h("button", { cls: "mini", text: "back", on: { click: () => { state.panel = null; renderSidebar(); renderPanel(); } } }),
+  ]));
+  if (!state.fencesFromServer) {
+    root.appendChild(h("div", { cls: "dim", text:
+      "GET /v1/fences unsupported by this broker; only fences created in this browser session are listed, and they can be cleared by id." }));
+  }
+
+  // server view: every fence incl. cleared/expired; session view: flattened rows
+  const rows = state.fencesFromServer
+    ? state.fences
+    : Object.keys(state.fenceIds).flatMap(ext => fencesForDevice(ext));
+
+  const table = h("table", { cls: "jobs" }, [
+    h("thead", {}, [h("tr", {}, ["id", "devices", "reason", "actor", "created", "until", "cleared", "state", "actions"].map(t => h("th", { text: t })))]),
+    h("tbody", {}, rows.map(f => {
+      const acts = h("td", { cls: "acts" });
+      if (isFenceActive(f)) {
+        acts.appendChild(h("button", { cls: "mini danger", text: "clear", on: { click: async () => {
+          const r = await mutate("/v1/fences/" + f.id + "/clear", { actor: "web-ui" }, "fence #" + f.id + " cleared");
+          if (r) {
+            // drop from session tracking too (fallback mode), then re-pull the server list
+            for (const ext of Object.keys(state.fenceIds)) {
+              state.fenceIds[ext] = state.fenceIds[ext].filter(x => x.id !== f.id);
+            }
+            await fetchServerFences();
+            renderPanel();
+          }
+        } } }));
+      }
+      return h("tr", {}, [
+        h("td", { cls: "mono", text: "#" + f.id }),
+        h("td", { cls: "mono dim", text: (f.device_ids || []).join(", ") || "—" }),
+        h("td", { text: f.reason || "—" }),
+        h("td", { cls: "mono dim", text: f.actor || "—" }),
+        h("td", { cls: "mono dim time", text: fmtTime(f.created_at) }),
+        h("td", { cls: "mono dim time", text: fmtTime(f.until) }),
+        h("td", { cls: "mono dim time", text: fmtTime(f.cleared_at) }),
+        h("td", {}, h("span", { cls: "badge " + (isFenceActive(f) ? "b-timedout" : "b-done"), text: (f.state || "active") })),
+        acts,
+      ]);
+    })),
+  ]);
+  root.appendChild(rows.length ? table : h("div", { cls: "empty", text: "no fences" + (state.fencesFromServer ? "" : " created this session") }));
+
+  const devSel = h("select", { cls: "fld" });
+  for (const d of state.devices) devSel.appendChild(h("option", { attrs: { value: d.ext_id }, text: d.ext_id }));
+  const reason = h("input", { cls: "fld", attrs: { placeholder: "reason" } });
+  const until = h("input", { cls: "fld", attrs: { type: "text", placeholder: "until (45m/2h or unix s, optional)" } });
+  const err = h("div", { cls: "form-error" });
+  const setBtn = h("button", { cls: "primary dangerbtn", text: "Set fence", on: { click: async () => {
+    err.textContent = "";
+    if (!devSel.value) { err.textContent = "pick a device (none registered?)"; return; }
+    const body = { device_ids: [devSel.value], reason: reason.value.trim() || "fenced from web UI", actor: "web-ui" };
+    const u = until.value.trim();
+    if (u) {
+      if (/^\d{9,}$/.test(u)) body.until = parseInt(u, 10);
+      else {
+        const secs = parseDur(u);
+        if (!secs) { err.textContent = "until: use 45m/2h/3600s or a unix timestamp"; return; }
+        body.until = Math.floor(Date.now() / 1000) + secs;
+      }
+    }
+    const summary = "POST /web/api/v1/fences\n\n" + JSON.stringify(body, null, 2);
+    if (!window.confirm("Confirm operation:\n\n" + summary)) return;
+    try {
+      const r = await api("/v1/fences", { method: "POST", body });
+      if (!state.fenceIds[devSel.value]) state.fenceIds[devSel.value] = [];
+      state.fenceIds[devSel.value].push({ id: r.id, reason: body.reason });
+      toast("fence #" + r.id + " set on " + devSel.value, "ok");
+      await fetchServerFences();
+      renderPanel();
+      refreshSoon();
+    } catch (e) { if (e.message !== "unauthorized") err.textContent = e.message; }
+  } } });
+  root.appendChild(h("div", { cls: "reg-form" }, [
+    h("h3", { cls: "sec", text: "set fence" }),
+    h("div", { cls: "frow" }, [h("span", { cls: "flab", text: "device" }), devSel]),
+    h("div", { cls: "frow" }, [h("span", { cls: "flab", text: "reason" }), reason]),
+    h("div", { cls: "frow" }, [h("span", { cls: "flab", text: "until" }), until]),
+    err, setBtn,
+  ]));
+}
+
+// ---------------------------------------------------------------------------
 // device config modal: max_concurrent, tags, fence set/clear
 // ---------------------------------------------------------------------------
 function openDeviceConfigModal(ext) {
@@ -887,27 +1102,31 @@ function openDeviceConfigModal(ext) {
   if (dev && Array.isArray(dev.tags)) tags.value = dev.tags.join(", ");
   const cfgErr = h("div", { cls: "form-error" });
 
-  // fence section
+  // fence section — server list when GET /v1/fences is available, else
+  // session-tracked fallback (see fetchServerFences)
   const reason = h("input", { cls: "fld", attrs: { placeholder: "reason" } });
   const until = h("input", { cls: "fld", attrs: { type: "text", placeholder: "until (45m/2h or unix s, optional)" } });
   const fenceErr = h("div", { cls: "form-error" });
-  const known = state.fenceIds[ext] || [];
   const fenceList = h("div", { cls: "fence-list" });
   const renderFences = () => {
     fenceList.textContent = "";
+    const known = fencesForDevice(ext);
     if (known.length === 0) {
-      fenceList.appendChild(h("div", { cls: "dim", text: "no fences created this session" +
-        (dev && dev.fenced ? " — device IS fenced (id unknown; no fence-list route exists)" : "") }));
+      fenceList.appendChild(h("div", { cls: "dim", text:
+        (state.fencesFromServer ? "no fences on this device" : "no fences created this session") +
+        (dev && dev.fenced ? " — device IS fenced (reload to re-pull the fence list)" : "") }));
       return;
     }
     for (const fr of known) {
       fenceList.appendChild(h("div", { cls: "fence-row" }, [
         h("span", { cls: "mono", text: "fence #" + fr.id }),
         h("span", { cls: "dim", text: fr.reason || "" }),
+        fr.until ? h("span", { cls: "dim", text: "until " + fmtTime(fr.until) }) : null,
         h("button", { cls: "mini danger", text: "clear", on: { click: async () => {
           const r = await mutate("/v1/fences/" + fr.id + "/clear", {}, "fence #" + fr.id + " cleared");
           if (r) {
-            state.fenceIds[ext] = known.filter(x => x.id !== fr.id);
+            state.fenceIds[ext] = (state.fenceIds[ext] || []).filter(x => x.id !== fr.id);
+            await fetchServerFences();
             renderFences();
           }
         } } }),
@@ -957,6 +1176,7 @@ function openDeviceConfigModal(ext) {
         if (!state.fenceIds[ext]) state.fenceIds[ext] = [];
         state.fenceIds[ext].push({ id: r.id, reason: body.reason });
         toast("fence #" + r.id + " set on " + ext, "ok");
+        await fetchServerFences();
         renderFences();
         refreshSoon();
       } catch (e) { if (e.message !== "unauthorized") fenceErr.textContent = e.message; }
@@ -979,6 +1199,7 @@ function init() {
   $("#btn-logout").addEventListener("click", doLogout);
   $("#btn-submit").addEventListener("click", openSubmitModal);
   $("#btn-hosts").addEventListener("click", () => openPanel("hosts"));
+  $("#btn-fences").addEventListener("click", () => openPanel("fences"));
   $("#btn-leases").addEventListener("click", () => openPanel("leases"));
   $("#btn-all").addEventListener("click", () => setSelected(null));
   $("#refresh-interval").addEventListener("change", (e) => {

@@ -26,11 +26,33 @@ Create a job.
       "priority": "normal",
       "submitter": "hermes-session-sa-1",
       "notify_url": null,
-      "cleanup_orphans": false
+      "cleanup_orphans": false,
+      "foreign_policy": "block",
+      "fit_margin_mb": 2048
     }
 
 Duplicate `idempotency_key` returns the original job, HTTP 200 with
 `duplicate: true`.
+
+`foreign_policy` (optional, migration 007, default `block`) replaces the
+legacy `requirements.allow_foreign` boolean with a three-way policy for
+devices a probe saw occupied by foreign compute processes:
+
+| policy | semantics |
+|---|---|
+| `block` (default) | any fresh foreign occupancy refuses the card (`why: foreign_work`; stale verdicts refuse fail-safe as `probe_stale`) |
+| `fit` | the card may host the job DESPITE foreign occupancy if the probe is fresh AND live `vram_free_mb - fit_margin_mb >= vram_each_mb`; insufficient headroom refuses with the new reason `foreign_fit`, stale/unknown probe data still refuses as `probe_stale` (fail-safe unchanged). `max_concurrent` and leases STILL bind under fit — the gpu-box-2 one-HIP-process rule survives via `max_concurrent` |
+| `ignore` | foreign check skipped entirely (= old `allow_foreign: true`) |
+
+Legacy mapping: `requirements.allow_foreign=true` maps to `ignore` when
+`foreign_policy` is absent; an explicit `foreign_policy` wins when both are
+provided. `allow_foreign` stays accepted for API compat and is reflected in
+the job view alongside `foreign_policy` + `fit_margin_mb`. `fit_margin_mb`
+(int MB, default 2048) only matters under `fit`; it may also be posted
+inside `requirements` (top-level wins). CLI: `--foreign-policy
+block|fit|ignore`, `--fit-margin 2g|2048m` (same parsing as `--vram`).
+Estimate/backfill treat fit-admitted jobs normally — foreign occupancy is
+already netted out of `vram_free_mb` by the probe.
 
 `notify_url` (optional): on a terminal transition the broker POSTs a signed
 notification to this URL (see "Terminal notification" in
@@ -53,8 +75,8 @@ staleness threshold, or marked `stale` after a failed probe) gets reason
 stale occupancy data refuses fail-safe rather than silently inheriting a
 `foreign_work` block forever.
 
-CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign --notify https://... --cleanup-orphans -- bash -lc '...'`
-MCP: `job_submit` (arg `cleanup_orphans: true`)
+CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy fit --fit-margin 2g --notify https://... --cleanup-orphans -- bash -lc '...'`
+MCP: `job_submit` (args `cleanup_orphans: true`, `foreign_policy`, `fit_margin_mb`)
 
 ### status / list
     GET /v1/jobs/{id}         # full record incl. events
@@ -134,15 +156,23 @@ Why a job has not started.
     {"reason": "foreign_work", "detail": "needs 1 gpu(s) with 16000MB free each: only candidate gpu-box-1:gpu0 (16800MB free) is occupied by foreign compute work (foreign pids: pid 31337 vllm 33000MB)"}
 
 Stable reasons: `no_fit`, `fenced`, `not_before`, `depends_on`,
-`blocked_by_lease`, `foreign_work`, `probe_stale`.
-(The reasons list is unchanged this wave - notify and orphan-cleanup
-features reuse these states rather than adding new why-reasons.)
+`blocked_by_lease`, `foreign_work`, `probe_stale`, `foreign_fit`.
+`foreign_fit` (migration 007) is a policy=`fit` refusal: the live free
+minus the job's margin was insufficient, e.g.
+`needs 1 gpu(s) with 26000MB free each: candidate h1:gpu0: needs 26000MB + margin 4096MB, live free 30000MB (foreign pids: pid 777 vllm 2000MB)`.
+Like `foreign_work`/`probe_stale`, a `foreign_fit` refusal never becomes a
+backfill capacity blocker.
 
 CLI: `jobd why <id>`
 MCP: `job_why_not_scheduled`
 
 ### leases (standalone holds)
     POST /v1/leases          {"holder": "...", "device_ids": [...], "tags": ["interruptible"]}
+    GET  /v1/leases[?state=held]   # ALL states by default (held/released/
+                             # revoked/expired — incl. terminal history; the
+                             # UI filters client-side). Row keys: id, holder,
+                             # device_ids, tags, acquired_at, released_at,
+                             # expires_at, state
     POST /v1/leases/{id}/release
     POST /v1/leases/{id}/renew
 Used by supervisors that hold a slot outside a job (e.g. an inference server).
@@ -158,26 +188,30 @@ card - operator-protected long-runners stay untouched, but a plain job's
 strays must be cleaned up manually. Legacy: the pre-migration-006
 convention of putting `"cleanup-orphans"` in `may_preempt_tags` is still
 accepted on submit and honored for old rows, but is deprecated.
-CLI: `jobd lease acquire|release|renew`
-MCP: `lease_acquire`, `lease_release`, `lease_renew`
+CLI: `jobd lease acquire|release|renew|list [--state held]`
+MCP: `lease_acquire`, `lease_release`, `lease_renew`, `lease_list`
 
 ### fences
     POST /v1/fences          {"device_ids": [...], "reason": "ws73 chain owns GPU0", "until": "..."}
+    GET  /v1/fences[?state=active]  # ALL rows by default (active + cleared
+                             # history). Row keys: id, device_ids, reason,
+                             # actor, created_at, until, cleared_at, state
 Blocked admission; logged. Cleared by POST /v1/fences/{id}/clear or expiry.
-CLI: `jobd fence <device> [--until ...]`
-MCP: `fence_set`, `fence_clear`
+CLI: `jobd fence <device> [--until ...]`, `jobd fence list [--state active]`
+MCP: `fence_set`, `fence_clear`, `fence_list`
 
 ## MCP tool list (v1)
 
 job_submit, job_status, job_list, job_wait, job_estimate, job_cancel,
 job_move, job_logs, job_why_not_scheduled, job_beat, hosts, devices,
-device_config, lease_acquire, lease_release, lease_renew, fence_set,
-fence_clear, events
-(19 tools). Submit arguments include deadline_s, stall_after_s, notify_url,
-cleanup_orphans, and requirements.allow_foreign; job_wait blocks client-side until the job
+device_config, lease_acquire, lease_release, lease_renew, lease_list,
+fence_set, fence_clear, fence_list, events
+(21 tools). Submit arguments include deadline_s, stall_after_s, notify_url,
+cleanup_orphans, foreign_policy, fit_margin_mb, and legacy
+requirements.allow_foreign; job_wait blocks client-side until the job
 turns terminal or its timeout_s elapses (see the wait verb above);
-lease_acquire includes expires_in_s; device_config sets max_concurrent and
-tags.
+lease_acquire includes expires_in_s; lease_list/fence_list take an optional
+state filter; device_config sets max_concurrent and tags.
 
 ## Conventions
 

@@ -1,5 +1,5 @@
 // Package mcp implements the MCP stdio front-end: a JSON-RPC 2.0 server
-// over newline-delimited JSON on stdin/stdout, exposing the 19 C5 tools
+// over newline-delimited JSON on stdin/stdout, exposing the 21 C5 tools
 // as thin proxies over the broker HTTP API (docs/api.md). It has no
 // store/scheduler imports - HTTP client only.
 package mcp
@@ -393,6 +393,11 @@ func arr() map[string]any {
 func obj() map[string]any   { return map[string]any{"type": "object"} }
 func bool_() map[string]any { return map[string]any{"type": "boolean"} }
 
+// enumStr is a string property constrained to the given values.
+func enumStr(values ...string) map[string]any {
+	return map[string]any{"type": "string", "enum": values}
+}
+
 // schema builds an object inputSchema with the given properties and
 // required keys.
 func schema(props map[string]map[string]any, required ...string) map[string]any {
@@ -436,6 +441,8 @@ var allTools = []tool{
 			"submitter":        str(),
 			"notify_url":       str(),
 			"cleanup_orphans":  bool_(),
+			"foreign_policy":   enumStr("block", "fit", "ignore"),
+			"fit_margin_mb":    num(),
 			"actor":            str(),
 		}, "queue", "command"),
 		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {
@@ -709,6 +716,30 @@ var allTools = []tool{
 			}
 			return s.do(ctx, http.MethodPost, fmt.Sprintf("/v1/fences/%d/clear", id), nil,
 				map[string]any{"actor": argStringOpt(args, "actor")})
+		},
+	},
+	{
+		name:        "fence_list",
+		description: "List fences (active + cleared history). Optional state filter: active|cleared.",
+		inputSchema: schema(map[string]map[string]any{"state": enumStr("active", "cleared")}),
+		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {
+			q := url.Values{}
+			if v := argStringOpt(args, "state"); v != "" {
+				q.Set("state", v)
+			}
+			return s.do(ctx, http.MethodGet, "/v1/fences", q, nil)
+		},
+	},
+	{
+		name:        "lease_list",
+		description: "List leases incl. terminal states (held|released|revoked|expired). Optional state filter.",
+		inputSchema: schema(map[string]map[string]any{"state": enumStr("held", "released", "revoked", "expired")}),
+		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {
+			q := url.Values{}
+			if v := argStringOpt(args, "state"); v != "" {
+				q.Set("state", v)
+			}
+			return s.do(ctx, http.MethodGet, "/v1/leases", q, nil)
 		},
 	},
 	{

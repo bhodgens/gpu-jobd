@@ -15,7 +15,8 @@ const jobCols = `id, idempotency_key, queue, requirements, command, is_shell,
 	submitter, priority, est_duration_s, signature, not_before, depends_on,
 	may_preempt_tags, deadline_s, last_beat_at, stall_after_s, state, host_id,
 	device_ids, remote_pid, log_path, exit_code, started_at, ended_at,
-	queued_at, created_at, notify_url, notify_state, cleanup_orphans`
+	queued_at, created_at, notify_url, notify_state, cleanup_orphans,
+	foreign_policy, fit_margin_mb`
 
 // scanJob scans one job row. command/device_ids/may_preempt_tags are JSON
 // columns; requirements is a JSON object.
@@ -29,13 +30,15 @@ func scanJob(row rowScanner) (*Job, error) {
 	var remotePID sql.NullInt64
 	var exitCode sql.NullInt64
 	var startedAt, endedAt sql.NullInt64
+	var fitMargin sql.NullInt64
 
 	if err := row.Scan(&j.ID, &idemKey, &j.Queue, &reqJSON, &cmdJSON, &isShell,
 		&j.Submitter, &j.Priority, &estDur, &j.Signature, &notBefore, &dependsOn,
 		&mayPreempt, &deadline, &lastBeat, &stallAfter, &j.State, &hostID,
 		&deviceIDs, &remotePID,
 		&j.LogPath, &exitCode, &startedAt, &endedAt, &j.QueuedAt, &j.CreatedAt,
-		&j.NotifyURL, &j.NotifyState, &cleanupOrphans); err != nil {
+		&j.NotifyURL, &j.NotifyState, &cleanupOrphans,
+		&j.ForeignPolicy, &fitMargin); err != nil {
 		return nil, err
 	}
 
@@ -90,6 +93,9 @@ func scanJob(row rowScanner) (*Job, error) {
 	}
 	j.MayPreemptTags = unmarshalStrings(mayPreempt)
 	j.CleanupOrphans = cleanupOrphans != 0
+	if fitMargin.Valid {
+		j.FitMarginMB = fitMargin.Int64
+	}
 	return &j, nil
 }
 
@@ -141,6 +147,29 @@ func (s *sqliteStore) CreateJob(j Job) (int64, error) {
 	state := j.State
 	if state == "" {
 		state = "queued"
+	}
+	// Foreign occupancy policy (migration 007). Legacy mapping: a job that
+	// only carries Requirements.AllowForeign (the pre-007 wire shape) maps
+	// true -> 'ignore' when ForeignPolicy is empty; an explicit policy
+	// always wins over the boolean. Absent both -> 'block' (the DB column
+	// default). fit_margin_mb <= 0 (unset, including an explicit 0 from a
+	// legacy client) becomes the documented 2048 MB default.
+	policy := j.ForeignPolicy
+	if policy == "" {
+		if j.Req.AllowForeign {
+			policy = "ignore"
+		} else {
+			policy = "block"
+		}
+	}
+	switch policy {
+	case "block", "fit", "ignore":
+	default:
+		return 0, fmt.Errorf("store: CreateJob: invalid foreign_policy %q (want block|fit|ignore)", policy)
+	}
+	j.ForeignPolicy = policy
+	if j.FitMarginMB <= 0 {
+		j.FitMarginMB = 2048
 	}
 	// Notify bookkeeping (brief H): any submitted job with a webhook URL is
 	// 'pending' until the notify worker reports sent/failed.
@@ -230,13 +259,14 @@ func (s *sqliteStore) CreateJob(j Job) (int64, error) {
 			 may_preempt_tags, deadline_s, last_beat_at, stall_after_s, state,
 			 host_id, device_ids, remote_pid,
 			 log_path, exit_code, started_at, ended_at, queued_at, created_at,
-			 notify_url, notify_state, cleanup_orphans)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 notify_url, notify_state, cleanup_orphans, foreign_policy, fit_margin_mb)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			idemKey, queue, reqJSON, cmdJSON, boolInt(j.IsShell), j.Submitter,
 			priority, estDur, j.Signature, notBefore, dependsOn,
 			mayPreempt, deadline, lastBeat, stallAfter, state, hostID, deviceIDs, remotePID,
 			j.LogPath, exitCode, startedAt, endedAt, j.QueuedAt, j.CreatedAt,
-			j.NotifyURL, notifyState, boolInt(j.CleanupOrphans))
+			j.NotifyURL, notifyState, boolInt(j.CleanupOrphans),
+			j.ForeignPolicy, j.FitMarginMB)
 		if execErr != nil {
 			return execErr
 		}
