@@ -119,7 +119,9 @@ func TestForeignPolicyRoundTrip(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Unset -> normalized to the block default with the 2048 margin.
+	// Unset -> normalized to the fit default (changed 2026-12-14; the DB
+	// column default stays 'block' for pre-007 rebuilt rows) with the
+	// 2048 margin.
 	def, err := st.CreateJob(newFPJob("fp-default", "", 0))
 	if err != nil {
 		t.Fatalf("CreateJob(default) error = %v", err)
@@ -128,8 +130,8 @@ func TestForeignPolicyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJob error = %v", err)
 	}
-	if got.ForeignPolicy != "block" || got.FitMarginMB != 2048 {
-		t.Fatalf("default row = (%q, %d), want (block, 2048)", got.ForeignPolicy, got.FitMarginMB)
+	if got.ForeignPolicy != "fit" || got.FitMarginMB != 2048 {
+		t.Fatalf("default row = (%q, %d), want (fit, 2048)", got.ForeignPolicy, got.FitMarginMB)
 	}
 
 	// Explicit fit + margin round-trips through GetJob, ListJobs, QueueFront.
@@ -200,15 +202,16 @@ func TestForeignPolicyLegacyAllowForeignMapping(t *testing.T) {
 		t.Fatalf("allow_foreign legacy row policy = %q, want ignore", got.ForeignPolicy)
 	}
 
-	// allow_foreign=false, no policy -> block.
+	// allow_foreign=false, no policy -> fit (the default; block is now
+	// opt-in-explicit).
 	j = newFPJob("legacy-off", "", 0)
 	id, err = st.CreateJob(j)
 	if err != nil {
 		t.Fatalf("CreateJob(legacy-off) error = %v", err)
 	}
 	got, _ = st.GetJob(id)
-	if got.ForeignPolicy != "block" {
-		t.Fatalf("plain row policy = %q, want block", got.ForeignPolicy)
+	if got.ForeignPolicy != "fit" {
+		t.Fatalf("plain row policy = %q, want fit", got.ForeignPolicy)
 	}
 
 	// Explicit policy WINS over the boolean when both are provided.

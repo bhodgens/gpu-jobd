@@ -34,8 +34,12 @@ and `mcp`):
 
 - `submit` - queue a job (`--queue --gpus --vram --mem --cpus --tags
   --host-pin --est --deadline --stall-after --not-before --after
-  --may-preempt --priority --notify --cleanup-orphans --foreign-policy
-  --fit-margin`)
+  --may-preempt --priority --notify --foreign-policy
+  --fit-margin --no-cleanup-orphans --cpu-only`; defaults: policy `fit`,
+  orphan cleanup on, notify = broker `JOBD_NOTIFY_URL`). Submits must
+  state at least one requirement dimension (gpus/vram/mem/cpus/tags/
+  host-pin) on a non-cpu queue, or pass `--cpu-only`; flat requirement
+  keys sent outside `requirements` are normalized into it and logged.
 - `status <id>` / `list` - job state, queue view
 - `estimate <id>` - queue position + projected start
 - `cancel <id>` / `move <id> --position N` / `beat <id>` / `logs <id>` /
@@ -81,14 +85,16 @@ CLI and MCP clients need no session cookies.
   (`nvidia-smi --query-compute-apps`, `rocm-smi --showpids`). Each job
   carries a `foreign_policy` choosing how the scheduler treats cards
   occupied by foreign processes:
-  - `block` (default): never place on a foreign-occupied card; `jobd why`
-    answers `foreign_work` with the PID summary.
-  - `fit`: the card may still host the job despite foreign occupancy if
+  - `fit` (default): the card may still host the job despite foreign
+    occupancy if
     the live probe shows `vram_free - fit_margin_mb >= vram_each_mb`
     (`--fit-margin 2g`, default 2048 MB; CPU pools unaffected;
     `max_concurrent` and leases still enforced). A stale or unknown
     probe fails safe to `probe_stale`; a fresh-but-insufficient card
     reports `foreign_fit` with the numbers.
+  - `block` (opt-out via `--foreign-policy block`): never place on a
+    foreign-occupied card; `jobd why`
+    answers `foreign_work` with the PID summary.
   - `ignore`: skip the foreign check entirely (what the legacy
     `--allow-foreign` boolean maps to; that field is still accepted for
     API compat, explicit `foreign_policy` wins).
@@ -103,14 +109,20 @@ CLI and MCP clients need no session cookies.
   submitter, ended_at, signature}` to that URL (5 attempts, 5s tick;
   delivery tracked as `notify_state`). Hermes webhook subscriptions are
   the intended consumer - an agent session wakes when its job finishes.
+  Since 2026-12-14 a submit that omits `--notify` inherits the broker's
+  `JOBD_NOTIFY_URL` fleet default; `--notify none` opts that job out.
+  Precedence: explicit URL > `none` > env default.
 - MCP `job_wait {id, timeout_s (default 600), poll_s (default 3)}`: the
   agent blocks client-side until the job turns terminal (or the timeout
   elapses, returning the current state with `timed_out_wait`) instead of
   burning turns polling `job_status`.
-- `jobd submit --cleanup-orphans` (API field `cleanup_orphans`, migration
-  006): when the job ends, the broker TERMs - then KILLs after the grace
+- Orphan cleanup (API field `cleanup_orphans`, migration 006) is ON by
+  default since 2026-12-14: when the job ends, the broker TERMs - then
+  KILLs after the grace
   window - the job's process group, so stray children don't linger as
-  `foreign_work`. Opt-in per job: orphans left by jobs without the flag
+  `foreign_work`. Opt-OUT per job: `jobd submit --no-cleanup-orphans`
+  (or `"cleanup_orphans": false` via API/MCP; `--cleanup-orphans` still
+  works, redundant with the default). Orphans left by opted-out jobs
   still show up as `foreign_work` and block admission. (The legacy
   `cleanup-orphans` value in `may_preempt_tags` still works for jobs
   submitted before the flag existed.)

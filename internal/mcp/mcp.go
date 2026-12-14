@@ -398,6 +398,12 @@ func enumStr(values ...string) map[string]any {
 	return map[string]any{"type": "string", "enum": values}
 }
 
+// desc attaches a JSON-schema description to a property map in place.
+func desc(prop map[string]any, text string) map[string]any {
+	prop["description"] = text
+	return prop
+}
+
 // schema builds an object inputSchema with the given properties and
 // required keys.
 func schema(props map[string]map[string]any, required ...string) map[string]any {
@@ -424,7 +430,7 @@ type tool struct {
 var allTools = []tool{
 	{
 		name:        "job_submit",
-		description: "Create a job. Arguments mirror the POST /v1/jobs body (snake_case).",
+		description: "Create a job. Arguments mirror the POST /v1/jobs body (snake_case). Put resource needs inside the \"requirements\" object (gpus/vram_each_mb/mem_mb/cpus/tags/host_pin/allow_foreign); flat top-level copies of those keys are normalized into requirements but the broker logs it. A job with all-zero requirements on a non-cpu queue is rejected: state what you need (gpus/vram/mem/cpus) or submit to the cpu queue; pass cpu_only:true to deliberately submit an unconstrained job to a non-cpu queue.",
 		inputSchema: schema(map[string]map[string]any{
 			"idempotency_key":  str(),
 			"queue":            str(),
@@ -439,10 +445,11 @@ var allTools = []tool{
 			"may_preempt_tags": arr(),
 			"priority":         str(),
 			"submitter":        str(),
-			"notify_url":       str(),
-			"cleanup_orphans":  bool_(),
-			"foreign_policy":   enumStr("block", "fit", "ignore"),
+			"notify_url":       desc(str(), "webhook POSTed the terminal state. Default: the broker's JOBD_NOTIFY_URL fleet default; 'none' opts out of it; an explicit http(s) URL wins over both"),
+			"cleanup_orphans":  desc(bool_(), "TERM/KILL the job's process group after exit. Default true; pass false explicitly to disable"),
+			"foreign_policy":   desc(enumStr("block", "fit", "ignore"), "foreign occupancy policy. Default 'fit' when unset; 'block' refuses foreign-occupied cards; 'ignore' skips the check"),
 			"fit_margin_mb":    num(),
+			"cpu_only":         desc(bool_(), "deliberately permit an all-zero requirements submit on a non-cpu queue (validation-only, not stored on the job); the cpu queue does not need it"),
 			"actor":            str(),
 		}, "queue", "command"),
 		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {

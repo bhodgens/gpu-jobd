@@ -57,7 +57,7 @@ already netted out of `vram_free_mb` by the probe.
 | idempotency_key | client-supplied; duplicate submits return the original job |
 | queue | resource selector (see selection below) |
 | requirements | gpus, vram_each_mb, mem_mb, cpus, tags, host pin (legacy `allow_foreign` still accepted on the wire; see foreign_policy) |
-| foreign_policy | `block` (default), `fit`, `ignore` (migration 007): how fresh foreign compute occupancy on a card gates admission. block: refuse (`foreign_work`). fit: admit when live `vram_free_mb - fit_margin_mb >= vram_each_mb` and the probe is fresh (stale/unknown still refuses `probe_stale`; insufficient headroom refuses `foreign_fit`); leases and `max_concurrent` still bind. ignore: skip the foreign check (what legacy `allow_foreign=true` maps to). Legacy mapping at CREATE time: `allow_foreign=true` => `ignore` when the request has no `foreign_policy`; an explicit policy wins when both are provided |
+| foreign_policy | `block`, `fit` (default), `ignore` (migration 007): how fresh foreign compute occupancy on a card gates admission. Default changed 2026-12-14: an unset policy resolves to `fit` in `store.CreateJob` (the DB column default stays `block` for rebuilt pre-007 rows; explicit values always honored). block: refuse (`foreign_work`). fit: admit when live `vram_free_mb - fit_margin_mb >= vram_each_mb` and the probe is fresh (stale/unknown still refuses `probe_stale`; insufficient headroom refuses `foreign_fit`); leases and `max_concurrent` still bind. ignore: skip the foreign check (what legacy `allow_foreign=true` maps to). Legacy mapping at CREATE time: `allow_foreign=true` => `ignore` when the request has no `foreign_policy` (takes precedence over the fit default); an explicit policy wins when both are provided |
 | fit_margin_mb | safety margin (MB, default 2048) subtracted from live free VRAM by policy `fit` |
 | command | argv or shell string to run via transport |
 | submitter | agent session id or user name |
@@ -66,11 +66,11 @@ already netted out of `vram_free_mb` by the probe.
 | not_before | earliest start time (UTC); job holds position but cannot start earlier |
 | depends_on | job id; this job starts only after that one reaches a terminal state |
 | may_preempt_tags | e.g. `interruptible`; when at queue front and due, holder is asked to release. Legacy note: the value `cleanup-orphans` used to be the orphan-cleanup opt-in convention; it is still accepted and honored on old rows but superseded by the `cleanup_orphans` column |
-| cleanup_orphans | 0 or 1 (migration 006): after the job's wrapper exits, the broker TERM/KILLs its process group so stray children don't linger as `foreign_work`; opt-in per job, default 0 |
+| cleanup_orphans | 0 or 1 (migration 006): after the job's wrapper exits, the broker TERM/KILLs its process group so stray children don't linger as `foreign_work`; ON by default since 2026-12-14 (API layer resolves an absent request field to true; the DB column default stays 0 for raw/legacy rows), per-job opt-out via explicit false |
 | deadline_s | hard cap; expiry -> TERM, grace, KILL -> state `timed_out` |
 | stall_after_s | inactivity cap: no `beat`/started activity for this long -> same TERM/KILL escalation -> `timed_out` |
 | last_beat_at | last heartbeat time (POST /v1/jobs/{id}/beat or `jobd beat`) |
-| notify_url | optional back-channel; on a terminal transition the broker POSTs the completion payload here (see "Terminal notification" below) |
+| notify_url | back-channel; on a terminal transition the broker POSTs the completion payload here (see "Terminal notification" below). Since 2026-12-14 an unset request value inherits the broker's `JOBD_NOTIFY_URL` fleet default; the sentinel `none` opts a job out (persisted empty). Precedence: explicit URL > `none` > env default |
 | notify_state | pending, sent, failed - delivery status of the terminal notification (jobs without notify_url leave it unset) |
 | state | queued, admitted, running, done, failed, canceled, preempted, timed_out |
 | host_id, device_ids | filled at admission |

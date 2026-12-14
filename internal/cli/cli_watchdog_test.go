@@ -20,7 +20,9 @@ import (
 func TestCLISubmitWatchdogFlags(t *testing.T) {
 	ts := newCLIFixture(t)
 
-	out, code := runCapture(t, "submit", "--queue", "gpu", "--deadline", "1m",
+	// (brief S edit: --gpus 1 — a bare zero-req gpu-queue submit exits 1
+	// by design now; --allow-foreign alone is not a requirement dimension.)
+	out, code := runCapture(t, "submit", "--queue", "gpu", "--gpus", "1", "--deadline", "1m",
 		"--stall-after", "30s", "--allow-foreign", "--json", "--", "true")
 	if code != 0 {
 		t.Fatalf("submit exit = %d, want 0 (stdout %q)", code, out)
@@ -57,7 +59,9 @@ func TestCLISubmitWatchdogFlags(t *testing.T) {
 func TestCLIBeat(t *testing.T) {
 	ts := newCLIFixture(t)
 
-	out, code := runCapture(t, "submit", "--queue", "gpu", "--json", "--", "true")
+	// (brief S edit: --gpus 1 — a bare zero-req gpu-queue submit exits 1
+	// by design now.)
+	out, code := runCapture(t, "submit", "--queue", "gpu", "--gpus", "1", "--json", "--", "true")
 	if code != 0 {
 		t.Fatalf("submit exit = %d (stdout %q)", code, out)
 	}

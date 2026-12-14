@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"gpu-jobd/internal/api"
+	"gpu-jobd/internal/store"
 )
 
 func fpGet(t *testing.T, url string) (int, []byte) {
@@ -47,8 +48,11 @@ func TestSubmitForeignPolicy(t *testing.T) {
 	_, ts, _ := newAPIFixture(t)
 
 	// explicit fit + margin (top-level).
+	// (brief S edit: a real requirements dimension was added — zero-req
+	// submits on the gpu queue are now rejected 400 by design.)
 	code, m, _ := doJSON(t, http.MethodPost, ts.URL+"/v1/jobs", map[string]any{
 		"queue":           "gpu",
+		"requirements":    map[string]any{"gpus": 1},
 		"command":         []string{"true"},
 		"submitter":       "fp",
 		"foreign_policy":  "fit",
@@ -75,9 +79,11 @@ func TestSubmitForeignPolicy(t *testing.T) {
 		t.Fatalf("requirements missing from job view: %v", j)
 	}
 
-	// defaults: no policy, no margin -> block + 2048 surfaced.
+	// defaults: no policy, no margin -> fit (default since brief R,
+	// 2026-12-14) + 2048 surfaced.
+	// (brief S edit: gpus:1 added — zero-req gpu-queue submits are 400 now.)
 	code, m, _ = doJSON(t, http.MethodPost, ts.URL+"/v1/jobs", map[string]any{
-		"queue": "gpu", "command": []string{"true"}, "submitter": "fp",
+		"queue": "gpu", "requirements": map[string]any{"gpus": 1}, "command": []string{"true"}, "submitter": "fp",
 		"idempotency_key": "fp-default",
 	})
 	if code != 200 {
@@ -88,8 +94,8 @@ func TestSubmitForeignPolicy(t *testing.T) {
 	if err := json.Unmarshal(job, &j); err != nil {
 		t.Fatalf("decode default job: %v", err)
 	}
-	if j["foreign_policy"] != "block" || j["fit_margin_mb"] != float64(2048) {
-		t.Fatalf("default job view = (%v, %v), want (block, 2048)", j["foreign_policy"], j["fit_margin_mb"])
+	if j["foreign_policy"] != "fit" || j["fit_margin_mb"] != float64(2048) {
+		t.Fatalf("default job view = (%v, %v), want (fit, 2048)", j["foreign_policy"], j["fit_margin_mb"])
 	}
 }
 
@@ -97,9 +103,11 @@ func TestSubmitForeignPolicyLegacyMapping(t *testing.T) {
 	_, ts, _ := newAPIFixture(t)
 
 	// legacy allow_foreign=true alone -> ignore.
+	// (brief S edit: gpus:1 added — allow_foreign is not a requirement
+	// dimension, so this body was an all-zero submit, now 400 by design.)
 	code, m, _ := doJSON(t, http.MethodPost, ts.URL+"/v1/jobs", map[string]any{
 		"queue": "gpu", "command": []string{"true"}, "submitter": "fp",
-		"requirements":    map[string]any{"allow_foreign": true},
+		"requirements":    map[string]any{"gpus": 1, "allow_foreign": true},
 		"idempotency_key": "fp-legacy",
 	})
 	if code != 200 {
@@ -119,9 +127,11 @@ func TestSubmitForeignPolicyLegacyMapping(t *testing.T) {
 	}
 
 	// explicit policy wins when both are provided.
+	// (brief S edit: gpus:1 added — allow_foreign alone is an all-zero
+	// requirements submit, now 400 by design.)
 	code, m, _ = doJSON(t, http.MethodPost, ts.URL+"/v1/jobs", map[string]any{
 		"queue": "gpu", "command": []string{"true"}, "submitter": "fp",
-		"requirements":    map[string]any{"allow_foreign": true},
+		"requirements":    map[string]any{"gpus": 1, "allow_foreign": true},
 		"foreign_policy":  "block",
 		"idempotency_key": "fp-both",
 	})
@@ -141,10 +151,12 @@ func TestSubmitForeignPolicyLegacyMapping(t *testing.T) {
 func TestSubmitForeignPolicyRequirementsLevel(t *testing.T) {
 	_, ts, _ := newAPIFixture(t)
 	// The SPA echoes foreign_policy/fit_margin_mb inside requirements too.
+	// (brief S edit: gpus:1 added — the rest of this body was an all-zero
+	// requirements submit, now 400 by design.)
 	code, m, _ := doJSON(t, http.MethodPost, ts.URL+"/v1/jobs", map[string]any{
 		"queue": "gpu", "command": []string{"true"}, "submitter": "fp",
 		"requirements": map[string]any{
-			"foreign_policy": "fit", "fit_margin_mb": 1024,
+			"gpus": 1, "foreign_policy": "fit", "fit_margin_mb": 1024,
 		},
 		"idempotency_key": "fp-reqlevel",
 	})
@@ -163,8 +175,10 @@ func TestSubmitForeignPolicyRequirementsLevel(t *testing.T) {
 
 func TestSubmitBadForeignPolicy400(t *testing.T) {
 	_, ts, _ := newAPIFixture(t)
+	// (brief S edit: gpus added so the 400 is the policy validation, not
+	// the all-zero requirements guard firing first.)
 	code, m, _ := doJSON(t, http.MethodPost, ts.URL+"/v1/jobs", map[string]any{
-		"queue": "gpu", "command": []string{"true"}, "submitter": "fp",
+		"queue": "gpu", "requirements": map[string]any{"gpus": 1}, "command": []string{"true"}, "submitter": "fp",
 		"foreign_policy": "bogus",
 	})
 	if code != http.StatusBadRequest {
@@ -173,7 +187,7 @@ func TestSubmitBadForeignPolicy400(t *testing.T) {
 	// and the requirements-level spelling
 	code, m, _ = doJSON(t, http.MethodPost, ts.URL+"/v1/jobs", map[string]any{
 		"queue": "gpu", "command": []string{"true"}, "submitter": "fp",
-		"requirements": map[string]any{"foreign_policy": "nope"},
+		"requirements": map[string]any{"gpus": 1, "foreign_policy": "nope"},
 	})
 	if code != http.StatusBadRequest {
 		t.Fatalf("bad req policy: status = %d, want 400 (%v)", code, m)
@@ -320,15 +334,18 @@ func TestLeaseListRoute(t *testing.T) {
 
 func TestServiceForeignPolicyValidation(t *testing.T) {
 	svc, _, _ := newAPIFixture(t)
+	// (brief S edit: Requirements{GPUs:1} added to each submit below so
+	// the assertions exercise the policy/margin validation instead of
+	// the new all-zero requirements guard.)
 	_, _, err := svc.SubmitJob(api.SubmitRequest{
-		Queue: "gpu", Command: []string{"true"}, ForeignPolicy: "wat",
+		Queue: "gpu", Requirements: store.Requirements{GPUs: 1}, Command: []string{"true"}, ForeignPolicy: "wat",
 		IdempotencyKey: "svc-bad",
 	})
 	if err == nil {
 		t.Fatal("SubmitJob(bogus policy) error = nil, want enum validation error")
 	}
 	_, _, err = svc.SubmitJob(api.SubmitRequest{
-		Queue: "gpu", Command: []string{"true"}, ForeignPolicy: "fit",
+		Queue: "gpu", Requirements: store.Requirements{GPUs: 1}, Command: []string{"true"}, ForeignPolicy: "fit",
 		IdempotencyKey: "svc-fit",
 	})
 	if err != nil {
@@ -336,7 +353,7 @@ func TestServiceForeignPolicyValidation(t *testing.T) {
 	}
 	// fit_margin_mb validation: negative rejected.
 	_, _, err = svc.SubmitJob(api.SubmitRequest{
-		Queue: "gpu", Command: []string{"true"}, IdempotencyKey: "svc-neg",
+		Queue: "gpu", Requirements: store.Requirements{GPUs: 1}, Command: []string{"true"}, IdempotencyKey: "svc-neg",
 		FitMarginMB: iptr64(-5),
 	})
 	if err == nil {

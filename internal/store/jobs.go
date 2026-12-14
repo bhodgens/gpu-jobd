@@ -151,15 +151,17 @@ func (s *sqliteStore) CreateJob(j Job) (int64, error) {
 	// Foreign occupancy policy (migration 007). Legacy mapping: a job that
 	// only carries Requirements.AllowForeign (the pre-007 wire shape) maps
 	// true -> 'ignore' when ForeignPolicy is empty; an explicit policy
-	// always wins over the boolean. Absent both -> 'block' (the DB column
-	// default). fit_margin_mb <= 0 (unset, including an explicit 0 from a
-	// legacy client) becomes the documented 2048 MB default.
+	// always wins over the boolean. Absent both -> 'fit' (default changed
+	// 2026-12-14 per owner directive; the DB column default remains
+	// 'block', which only pre-007 rebuilt rows carry). fit_margin_mb <= 0
+	// (unset, including an explicit 0 from a legacy client) becomes the
+	// documented 2048 MB default.
 	policy := j.ForeignPolicy
 	if policy == "" {
 		if j.Req.AllowForeign {
 			policy = "ignore"
 		} else {
-			policy = "block"
+			policy = "fit"
 		}
 	}
 	switch policy {

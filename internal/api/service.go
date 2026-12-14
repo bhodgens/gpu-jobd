@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -49,24 +50,38 @@ type Service struct {
 	St    store.Store
 	Sched *scheduler.Scheduler
 
+	// defaultNotifyURL is the fleet-wide notify default read once from
+	// JOBD_NOTIFY_URL in NewService ("" = unset). A submit whose request
+	// carries no notify_url gets this value; the request-level sentinel
+	// 'none' opts a job out of it (brief R).
+	defaultNotifyURL string
+
 	// notifierRef/notifierOnce hold the lazily-built webhook worker
 	// (notify.go) ServeLoop drives; zero value is valid.
 	notifierOnce sync.Once
 	notifierRef  *Notifier
 }
 
-// NewService returns a Service over st and sched.
+// NewService returns a Service over st and sched. The fleet notify default
+// is captured here from JOBD_NOTIFY_URL (read once at construction).
 func NewService(st store.Store, sched *scheduler.Scheduler) *Service {
-	return &Service{St: st, Sched: sched}
+	return &Service{St: st, Sched: sched, defaultNotifyURL: os.Getenv("JOBD_NOTIFY_URL")}
 }
 
 // SubmitRequest is the POST /v1/jobs body (docs/api.md, snake_case).
 // foreign_policy ('block'|'fit'|'ignore', migration 007) supersedes the
 // legacy requirements.allow_foreign boolean, which stays accepted for API
 // compat: allow_foreign=true maps to 'ignore' when foreign_policy is
-// absent; an explicit foreign_policy wins when both are provided.
+// absent; an explicit foreign_policy wins when both are provided. An
+// UNSET policy defaults to 'fit' (default changed 2026-12-14 per owner
+// directive; explicit 'block' remains fully honored as the disable).
 // fit_margin_mb (policy=fit safety margin, default 2048) may be set
 // top-level or inside requirements (top-level wins).
+// cleanup_orphans is a *bool (brief R): absent (nil) -> TRUE; explicit
+// false disables the post-exit process-group sweep.
+// notify_url precedence (brief R): explicit URL > 'none' sentinel
+// (case-insensitive explicit opt-out) > the broker's JOBD_NOTIFY_URL
+// fleet default captured in NewService.
 type SubmitRequest struct {
 	IdempotencyKey string             `json:"idempotency_key"`
 	Queue          string             `json:"queue"`
@@ -81,10 +96,26 @@ type SubmitRequest struct {
 	MayPreemptTags []string           `json:"may_preempt_tags,omitempty"`
 	Priority       string             `json:"priority,omitempty"`
 	Submitter      string             `json:"submitter"`
-	NotifyURL      string             `json:"notify_url,omitempty"`      // webhook POSTed on terminal state (migration 005)
-	CleanupOrphans bool               `json:"cleanup_orphans,omitempty"` // TERM/KILL the job's process group after exit (migration 006)
-	ForeignPolicy  string             `json:"foreign_policy,omitempty"`  // block|fit|ignore (migration 007)
-	FitMarginMB    *int64             `json:"fit_margin_mb,omitempty"`   // policy=fit margin MB; nil -> default 2048
+	NotifyURL      string             `json:"notify_url,omitempty"`     // webhook POSTed on terminal state (migration 005); 'none' opts out of the fleet default
+	CleanupOrphans *bool              `json:"cleanup_orphans"`          // TERM/KILL the job's process group after exit (migration 006); nil -> true
+	ForeignPolicy  string             `json:"foreign_policy,omitempty"` // block|fit|ignore (migration 007); empty -> fit default
+	FitMarginMB    *int64             `json:"fit_margin_mb,omitempty"`  // policy=fit margin MB; nil -> default 2048
+	// CPUOnly (brief S) is a validation-only bypass: it permits an
+	// all-zero requirements submit on a non-cpu queue. It is NOT
+	// persisted and NOT part of the wire Job shape.
+	CPUOnly bool `json:"cpu_only,omitempty"`
+	// NormalizedFlat (brief S) is set by the HTTP decoder when flat
+	// top-level requirement keys were lifted into requirements; SubmitJob
+	// then records a store_decision {action:'normalized',
+	// reason:'flat_requirements'} event on the fresh job. Ignored on the
+	// Service-level API by direct callers who state requirements properly.
+	NormalizedFlat bool `json:"-"`
+}
+
+// IsCPUQueue reports whether queue names the cpu queue — the zero-req
+// exemption of brief S. The default queue ("" -> "gpu") is never cpu.
+func isCPUQueue(queue string) bool {
+	return queue == "cpu"
 }
 
 // JobView is a job record plus its event log. The embedded Job carries
@@ -190,13 +221,24 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 	if len(req.Command) == 0 {
 		return JobView{}, false, fmt.Errorf("command must be non-empty")
 	}
-	if err := validateNotifyURL(req.NotifyURL); err != nil {
+	// Notify resolution (brief R): precedence explicit URL > 'none'
+	// sentinel (case-insensitive opt-out) > the JOBD_NOTIFY_URL fleet
+	// default captured in NewService. Validation runs on the RESOLVED
+	// value so a bad env default surfaces at submit time.
+	notifyURL := req.NotifyURL
+	if strings.EqualFold(notifyURL, "none") {
+		notifyURL = ""
+	} else if notifyURL == "" && !strings.EqualFold(s.defaultNotifyURL, "none") {
+		notifyURL = s.defaultNotifyURL
+	}
+	if err := validateNotifyURL(notifyURL); err != nil {
 		return JobView{}, false, err
 	}
 	// Foreign occupancy policy (migration 007): validate the enum before
 	// anything is written (bad value -> error, 400 at the HTTP layer). An
 	// explicit policy wins over the legacy allow_foreign bool; when absent,
-	// store.CreateJob applies the legacy mapping (allow_foreign -> ignore).
+	// store.CreateJob applies the legacy mapping (allow_foreign -> ignore,
+	// else the 'fit' default, changed 2026-12-14).
 	switch req.ForeignPolicy {
 	case "", "block", "fit", "ignore":
 	default:
@@ -205,11 +247,22 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 	if req.FitMarginMB != nil && *req.FitMarginMB < 0 {
 		return JobView{}, false, fmt.Errorf("fit_margin_mb must be >= 0")
 	}
+	// cleanup_orphans defaults TRUE (brief R): an absent field (nil) opts
+	// in; only an explicit false disables the post-exit sweep.
+	cleanupOrphans := req.CleanupOrphans == nil || *req.CleanupOrphans
 	if req.Queue == "" {
 		req.Queue = "gpu"
 	}
 	if req.HostPin != "" {
 		req.Requirements.HostPin = req.HostPin
+	}
+	// Silent-zero guard (brief S): a job whose requirements constrain
+	// nothing matches every pool and admits without a meaningful lease
+	// (incident job 214). Reject on any non-cpu queue unless the
+	// submitter explicitly opted into unconstrained with cpu_only:true.
+	// The cpu queue is exempt: zero requirements there is legitimate.
+	if !req.CPUOnly && !isCPUQueue(req.Queue) && requirementsZero(req.Requirements) {
+		return JobView{}, false, fmt.Errorf("%s", ZeroRequirementsMessage)
 	}
 	now := time.Now().UTC().Unix()
 	job := store.Job{
@@ -225,8 +278,8 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 		MayPreemptTags: req.MayPreemptTags,
 		Priority:       req.Priority,
 		Submitter:      req.Submitter,
-		NotifyURL:      req.NotifyURL,
-		CleanupOrphans: req.CleanupOrphans,
+		NotifyURL:      notifyURL,
+		CleanupOrphans: cleanupOrphans,
 		ForeignPolicy:  req.ForeignPolicy,
 		State:          "queued",
 		QueuedAt:       now,
@@ -253,6 +306,16 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 			EntityType: "job", EntityID: id,
 			Detail: map[string]any{"queue": req.Queue, "submitter": req.Submitter},
 		})
+		// Flat-key normalization (brief S): the HTTP decoder lifted top-
+		// level requirement keys into requirements before SubmitJob ran;
+		// leave a broker-log trace so the lift is never invisible.
+		if req.NormalizedFlat {
+			_ = s.St.AddEvent(store.Event{
+				Ts: now, Actor: req.Submitter, Type: "store_decision",
+				EntityType: "job", EntityID: id,
+				Detail: map[string]any{"action": "normalized", "reason": "flat_requirements"},
+			})
+		}
 	}
 	v, err := s.jobView(id)
 	if err != nil {

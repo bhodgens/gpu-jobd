@@ -366,7 +366,7 @@ func cmdSubmit(argv []string) int {
 	deadline := fs.String("deadline", "", "hard runtime limit (45m | 2700s | 2h); past it the watchdog TERM/KILLs the job")
 	stallAfter := fs.String("stall-after", "", "stall threshold (45m | 2700s | 2h); no beat within it -> watchdog TERM/KILL")
 	allowForeign := fs.Bool("allow-foreign", false, "legacy: admit on devices with foreign compute occupancy (maps to --foreign-policy ignore)")
-	foreignPolicy := fs.String("foreign-policy", "", "foreign occupancy policy: block (default) | fit (share with vram headroom + margin) | ignore")
+	foreignPolicy := fs.String("foreign-policy", "", "foreign occupancy policy: fit (default; share with vram headroom + margin) | block (opt-out: refuse foreign-occupied cards) | ignore")
 	fitMargin := fs.String("fit-margin", "", "policy=fit safety margin in MB below live free (16g | 2048m; default 2048)")
 	notBefore := fs.String("not-before", "", "start gate: HH:MM local next occurrence | RFC3339 | unix")
 	after := fs.String("after", "", "run after job id completes")
@@ -374,8 +374,10 @@ func cmdSubmit(argv []string) int {
 	priority := fs.String("priority", "normal", "priority")
 	idem := fs.String("idempotency-key", "", "idempotency key")
 	submitter := fs.String("submitter", "", "submitter identity")
-	notify := fs.String("notify", "", "webhook URL POSTed the job's terminal state (http/https)")
-	cleanupOrphans := fs.Bool("cleanup-orphans", false, "after the job exits, broker TERM then KILL (after grace) its process group so stray children don't linger as foreign_work")
+	notify := fs.String("notify", "", "webhook URL POSTed the job's terminal state (http/https); unset inherits the broker's JOBD_NOTIFY_URL fleet default, 'none' opts the job out of it")
+	cleanupOrphans := fs.Bool("cleanup-orphans", false, "legacy no-op: orphan cleanup is now ON by default (broker TERM then KILL (after grace) the job's process group after exit); kept for compatibility, use --no-cleanup-orphans to disable")
+	noCleanupOrphans := fs.Bool("no-cleanup-orphans", false, "disable the default post-exit process-group cleanup for this job")
+	cpuOnly := fs.Bool("cpu-only", false, "deliberately submit an unconstrained job (zero requirements) to a non-cpu queue; validation-only bypass, not stored on the job")
 	cmd, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse
@@ -455,6 +457,18 @@ func cmdSubmit(argv []string) int {
 		fitMarginMB = mb
 	}
 
+	// Silent-zero guard (brief S): pre-check the requirement flags
+	// client-side so `jobd submit -- bash` fails at exit 1 with guidance
+	// instead of a round-trip; the server enforces the same rule. A
+	// deliberately unconstrained non-cpu-queue submit opts in with
+	// --cpu-only, which sets the validation-only cpu_only body field.
+	reqZero := rf.gpus == 0 && vramMB == 0 && rf.memMB == 0 && rf.cpus == 0 &&
+		rf.tags == "" && rf.pin == ""
+	if reqZero && *queue != "cpu" && !*cpuOnly {
+		fmt.Fprintf(os.Stdout, "jobd submit: %s\n", api.ZeroRequirementsMessage)
+		return exitUse
+	}
+
 	body := map[string]any{
 		"idempotency_key": *idem,
 		"queue":           *queue,
@@ -477,13 +491,25 @@ func cmdSubmit(argv []string) int {
 		"priority":         *priority,
 		"submitter":        *submitter,
 		"notify_url":       *notify,
-		"cleanup_orphans":  *cleanupOrphans,
+	}
+	// cleanup_orphans (brief R): default ON server-side. --no-cleanup-orphans
+	// sends an explicit false (the opt-out); --cleanup-orphans sends an
+	// explicit true (redundant with the default, kept for compatibility);
+	// neither flag omits the field so the server-side default applies.
+	switch {
+	case *noCleanupOrphans:
+		body["cleanup_orphans"] = false
+	case *cleanupOrphans:
+		body["cleanup_orphans"] = true
 	}
 	if *foreignPolicy != "" {
 		body["foreign_policy"] = *foreignPolicy
 	}
 	if fitMarginMB > 0 {
 		body["fit_margin_mb"] = fitMarginMB
+	}
+	if *cpuOnly {
+		body["cpu_only"] = true // brief S: validation-only bypass, not persisted
 	}
 	b, err := json.Marshal(body)
 	if err != nil {

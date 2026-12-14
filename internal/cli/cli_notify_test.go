@@ -20,7 +20,9 @@ func TestCLISubmitNotifyFlag(t *testing.T) {
 	newCLIFixture(t)
 
 	const webhook = "https://hooks.example.com/jobd"
-	out, code := runCapture(t, "submit", "--queue", "gpu", "--notify", webhook, "--json", "--", "true")
+	// (brief S edit: --gpus 1 — a bare zero-req gpu-queue submit exits 1
+	// by design now.)
+	out, code := runCapture(t, "submit", "--queue", "gpu", "--gpus", "1", "--notify", webhook, "--json", "--", "true")
 	if code != 0 {
 		t.Fatalf("submit --notify exit = %d, want 0 (output: %q)", code, out)
 	}
@@ -56,7 +58,10 @@ func TestCLISubmitNotifyFlag(t *testing.T) {
 func TestCLISubmitRejectsBadNotifyURL(t *testing.T) {
 	newCLIFixture(t)
 
-	out, code := runCapture(t, "submit", "--queue", "gpu", "--notify", "ftp://nope.example/x", "--", "true")
+	// (brief S edit: --gpus 1 added — without a requirement dimension the
+	// CLI pre-check now fires first and the notify_url check is never
+	// reached.)
+	out, code := runCapture(t, "submit", "--queue", "gpu", "--gpus", "1", "--notify", "ftp://nope.example/x", "--", "true")
 	if code == 0 {
 		t.Fatalf("submit --notify ftp:// exit = 0, want nonzero (output: %q)", out)
 	}

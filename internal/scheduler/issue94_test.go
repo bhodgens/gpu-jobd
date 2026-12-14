@@ -73,10 +73,17 @@ func newStaleFixture(t *testing.T, opts scheduler.Options) *fixture {
 	return &fixture{st: st, tp: tp, sched: sched}
 }
 
-// submitStale is submit-with-requirements for the freshness axis.
+// submitStale is submit-with-requirements for the freshness axis. The
+// non-allow rows pin ForeignPolicy=block explicitly: since 2026-12-14 the
+// unset default is 'fit' (brief R), and this file tests the fail-safe
+// refusal semantics that block (and fit-on-stale) guarantee.
 func submitStale(t *testing.T, f *fixture, allow bool) int64 {
 	t.Helper()
 	f.seq++
+	policy := ""
+	if !allow {
+		policy = "block"
+	}
 	id, err := f.st.CreateJob(store.Job{
 		IdempotencyKey: "i94-" + string(rune('a'+f.seq)),
 		Queue:          "gpu",
@@ -85,10 +92,11 @@ func submitStale(t *testing.T, f *fixture, allow bool) int64 {
 			VRAMEachMB:   10000,
 			AllowForeign: allow,
 		},
-		Command:   []string{"sleep", "60"},
-		Submitter: "test",
-		Priority:  "normal",
-		State:     "queued",
+		Command:       []string{"sleep", "60"},
+		Submitter:     "test",
+		Priority:      "normal",
+		State:         "queued",
+		ForeignPolicy: policy,
 	})
 	if err != nil {
 		t.Fatalf("CreateJob error = %v", err)

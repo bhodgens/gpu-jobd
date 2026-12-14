@@ -94,6 +94,12 @@ func TestE2EWatchdog(t *testing.T) {
 
 		submit := func(key string, allow bool) int64 {
 			t.Helper()
+			// Since 2026-12-14 the unset policy default is 'fit' (brief R);
+			// the refusal leg of this gate pins the explicit block opt-out.
+			policy := ""
+			if !allow {
+				policy = "block"
+			}
 			id, err := r.st.CreateJob(store.Job{
 				IdempotencyKey: key,
 				Queue:          "foreign",
@@ -105,6 +111,7 @@ func TestE2EWatchdog(t *testing.T) {
 				Priority:       "normal",
 				QueuedAt:       t0,
 				CreatedAt:      t0,
+				ForeignPolicy:  policy,
 			})
 			if err != nil {
 				t.Fatalf("CreateJob(%s): %v", key, err)

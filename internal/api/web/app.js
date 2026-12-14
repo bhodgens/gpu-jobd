@@ -749,15 +749,17 @@ function openSubmitModal() {
   prio.value = "normal";
   const prioWrap = h("label", { cls: "frow" }, [h("span", { cls: "flab", text: "priority" }), prio]);
   const preTags = f("preempt", "may_preempt_tags (csv)");
-  const notify = f("notify", "notify_url");
+  const notify = f("notify", "notify_url", "text", "webhook URL; empty = broker fleet default (JOBD_NOTIFY_URL), 'none' opts out");
+  notify.input.placeholder = "empty = fleet default · 'none' opts out";
   // foreign-work policy (replaces the legacy allow_foreign checkbox; the
-  // backend still accepts the boolean for API compat, the SPA no longer sends it)
+  // backend still accepts the boolean for API compat, the SPA no longer sends it).
+  // Default is fit since brief R (2026-12-14); block is the explicit opt-out.
   const policy = h("select", { cls: "fld" }, [
-    h("option", { attrs: { value: "block" }, text: "block — refuse cards with foreign processes (default)" }),
-    h("option", { attrs: { value: "fit" }, text: "fit — share a foreign-occupied card if live free VRAM minus margin fits" }),
+    h("option", { attrs: { value: "fit" }, text: "fit — share a foreign-occupied card if live free VRAM minus margin fits (default)" }),
+    h("option", { attrs: { value: "block" }, text: "block — refuse cards with foreign processes (opt-out)" }),
     h("option", { attrs: { value: "ignore" }, text: "ignore — skip the foreign check entirely" }),
   ]);
-  policy.value = "block";
+  policy.value = "fit";
   const policyHelp = h("div", { cls: "fhint" });
   const POLICY_HELP = {
     block: "Never placed on a card with unmanaged processes; waits until it is clean.",
@@ -773,9 +775,11 @@ function openSubmitModal() {
   const fitMargin = f("fit_margin", "fit_margin (MB, policy=fit)", "number");
   fitMargin.input.value = "2048";
   fitMargin.input.title = "headroom kept free beside foreign occupancy; used with policy=fit";
-  const cleanup = h("input", { attrs: { type: "checkbox", id: "sub-co" } });
+  // cleanup_orphans defaults ON since brief R (2026-12-14): checked means
+  // the sweep runs; disable via uncheck (sends an explicit false).
+  const cleanup = h("input", { attrs: { type: "checkbox", id: "sub-co", checked: "" } });
   const chkWrap = h("div", { cls: "frow checks" }, [
-    h("label", { cls: "chk" }, [cleanup, h("span", { text: "cleanup_orphans" })]),
+    h("label", { cls: "chk" }, [cleanup, h("span", { text: "cleanup_orphans (on by default — disable via uncheck)" })]),
   ]);
 
   // warn live when the command has quote characters (space-splitting loses them)

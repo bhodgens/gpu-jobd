@@ -18,7 +18,9 @@ import (
 func TestCLISubmitForeignPolicyFlags(t *testing.T) {
 	ts := newCLIFixture(t)
 
-	out, code := runCapture(t, "submit", "--queue", "gpu",
+	// (brief S edit: --gpus 1 — a bare zero-req gpu-queue submit exits 1
+	// by design now; this test pins the foreign-policy flags.)
+	out, code := runCapture(t, "submit", "--queue", "gpu", "--gpus", "1",
 		"--foreign-policy", "fit", "--fit-margin", "4g",
 		"--json", "--", "true")
 	if code != 0 {
@@ -46,8 +48,8 @@ func TestCLISubmitForeignPolicyFlags(t *testing.T) {
 		t.Fatalf("fit_margin_mb = %v, want 4096", job["fit_margin_mb"])
 	}
 
-	// bare MB form
-	out, code = runCapture(t, "submit", "--queue", "gpu",
+	// bare MB form (brief S edit: --gpus 1, same reason as above)
+	out, code = runCapture(t, "submit", "--queue", "gpu", "--gpus", "1",
 		"--foreign-policy", "ignore", "--fit-margin", "2048m",
 		"--json", "--", "true")
 	if code != 0 {

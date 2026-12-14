@@ -101,7 +101,9 @@ func runCapture(t *testing.T, args ...string) (string, int) {
 func TestCLISubmitJSON(t *testing.T) {
 	newCLIFixture(t)
 
-	out, code := runCapture(t, "submit", "--queue", "gpu", "--json", "--", "true")
+	// (brief S edit: --gpus 1 added — a bare zero-requirements submit to
+	// the gpu queue now exits 1 by design.)
+	out, code := runCapture(t, "submit", "--queue", "gpu", "--gpus", "1", "--json", "--", "true")
 	if code != 0 {
 		t.Fatalf("submit exit = %d, want 0 (stdout: %q)", code, out)
 	}

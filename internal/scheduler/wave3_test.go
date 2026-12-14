@@ -83,9 +83,16 @@ func TestRegisterHostPersistsForeignOccupancy(t *testing.T) {
 // ---------------------------------------------------------------- admission gate
 
 // submitForeign is submit-with-requirements for the allow_foreign axis.
+// The no-allow row pins ForeignPolicy explicitly: since 2026-12-14 the
+// unset default is 'fit', so the block refusal this test pins only holds
+// as an explicit opt-out (brief R).
 func submitForeign(t *testing.T, f *fixture, allow bool) int64 {
 	t.Helper()
 	f.seq++
+	policy := ""
+	if !allow {
+		policy = "block"
+	}
 	id, err := f.st.CreateJob(store.Job{
 		IdempotencyKey: fmt.Sprintf("fx-%d", f.seq),
 		Queue:          "gpu",
@@ -94,10 +101,11 @@ func submitForeign(t *testing.T, f *fixture, allow bool) int64 {
 			VRAMEachMB:   10000,
 			AllowForeign: allow,
 		},
-		Command:   []string{"sleep", "60"},
-		Submitter: "test",
-		Priority:  "normal",
-		State:     "queued",
+		Command:       []string{"sleep", "60"},
+		Submitter:     "test",
+		Priority:      "normal",
+		State:         "queued",
+		ForeignPolicy: policy,
 	})
 	if err != nil {
 		t.Fatalf("CreateJob error = %v", err)

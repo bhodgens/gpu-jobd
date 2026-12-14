@@ -163,9 +163,10 @@ type submitBodyIn struct {
 	Priority       string           `json:"priority"`
 	Submitter      string           `json:"submitter"`
 	NotifyURL      string           `json:"notify_url"`
-	CleanupOrphans bool             `json:"cleanup_orphans"`
+	CleanupOrphans *bool            `json:"cleanup_orphans"` // absent -> nil -> SubmitJob default true (brief R)
 	ForeignPolicy  string           `json:"foreign_policy"`
 	FitMarginMB    *int64           `json:"fit_margin_mb"`
+	CPUOnly        bool             `json:"cpu_only"` // brief S: validation-only bypass of the zero-req rejection (not persisted)
 }
 
 // toSubmitRequest maps the decoded body to the pinned SubmitRequest.
@@ -204,16 +205,36 @@ func (b submitBodyIn) toSubmitRequest() SubmitRequest {
 		CleanupOrphans: b.CleanupOrphans,
 		ForeignPolicy:  policy,
 		FitMarginMB:    margin,
+		CPUOnly:        b.CPUOnly,
 	}
 }
 
 func (s *Service) handleJobSubmit(w http.ResponseWriter, r *http.Request) {
+	// Strict decode (brief S): read the raw body first so flat top-level
+	// requirement keys are visible before the typed decode silently
+	// zeroes them (incident job 214).
+	var raw map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		errJSON(w, http.StatusBadRequest, "decode body: "+err.Error())
+		return
+	}
+	normalized, shapeErr := submitShape(raw)
+	if shapeErr != "" {
+		errJSON(w, http.StatusBadRequest, shapeErr)
+		return
+	}
+	rebuilt, err := json.Marshal(raw)
+	if err != nil {
+		errJSON(w, http.StatusBadRequest, "re-encode body: "+err.Error())
+		return
+	}
 	var body submitBodyIn
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(rebuilt, &body); err != nil {
 		errJSON(w, http.StatusBadRequest, "decode body: "+err.Error())
 		return
 	}
 	req := body.toSubmitRequest()
+	req.NormalizedFlat = normalized
 	if req.IdempotencyKey == "" {
 		req.IdempotencyKey = uuid.NewString()
 	}

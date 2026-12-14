@@ -3,10 +3,11 @@ package scheduler_test
 // foreign_policy_test.go covers brief P (new file only — committed gate
 // files untouched): the three foreign occupancy policies on a
 // foreign-occupied card (probe fresh, 30000MB free):
-//   - block (default): unchanged fail-safe foreign_work refusal,
-//   - fit: admits when live free - margin >= vram_each_mb, refuses with
-//     the NEW stable reason 'foreign_fit' (contract detail template) when
-//     the headroom is short, refuses probe_stale when the verdict is stale,
+//   - fit (default since 2026-12-14, brief R): admits when live free -
+//     margin >= vram_each_mb, refuses with the NEW stable reason
+//     'foreign_fit' (contract detail template) when the headroom is
+//     short, refuses probe_stale when the verdict is stale,
+//   - block (explicit opt-out): unchanged fail-safe foreign_work refusal,
 //   - ignore: skips the foreign check entirely (old allow_foreign),
 //   - legacy Requirements.AllowForeign=true still behaves as ignore,
 //   - leases and max_concurrent STILL bind under fit (the gpu-box-2
@@ -96,14 +97,40 @@ func TestForeignPolicyBlockUnchanged(t *testing.T) {
 	}
 }
 
-func TestForeignPolicyDefaultIsBlock(t *testing.T) {
+func TestForeignPolicyDefaultIsFit(t *testing.T) {
+	// Default changed 2026-12-14 (brief R): CreateJob normalizes '' -> fit,
+	// so a default-policy job with sufficient live-free headroom admits
+	// onto a foreign-occupied card, and one short of headroom refuses with
+	// foreign_fit (not foreign_work).
 	f := newFPPolicyFixture(t, 0)
-	id := submitPolicy(t, f, "", 0, 10000) // CreateJob normalizes '' -> block
-	if admitted := f.admit(t, nowUnix()); admitted[id] {
-		t.Fatal("default-policy job admitted onto a foreign-occupied device")
+	f.seq++
+	id, err := f.st.CreateJob(store.Job{
+		IdempotencyKey: "fp-default-fit",
+		Queue:          "gpu",
+		Req:            store.Requirements{GPUs: 1, VRAMEachMB: 10000},
+		Command:        []string{"sleep", "60"},
+		Submitter:      "test",
+		Priority:       "normal",
+		State:          "queued",
+	})
+	if err != nil {
+		t.Fatalf("CreateJob error = %v", err)
 	}
-	if got, _ := f.sched.WhyNotScheduled(id); got != "foreign_work" {
-		t.Fatalf("why = %q, want foreign_work", got)
+	if j, err := f.st.GetJob(id); err != nil || j.ForeignPolicy != "fit" {
+		t.Fatalf("default row policy = %v (%v), want fit", j, err)
+	}
+	if admitted := f.admit(t, nowUnix()); !admitted[id] {
+		w, _ := f.sched.WhyNotScheduled(id)
+		t.Fatalf("default-policy (fit) job not admitted despite headroom (why=%q)", w)
+	}
+	// Explicit 'block' remains the disable: refused as foreign_work.
+	f2 := newFPPolicyFixture(t, 0)
+	bid := submitPolicy(t, f2, "block", 0, 10000)
+	if admitted := f2.admit(t, nowUnix()); admitted[bid] {
+		t.Fatal("explicit block-policy job admitted onto a foreign-occupied device")
+	}
+	if got, _ := f2.sched.WhyNotScheduled(bid); got != "foreign_work" {
+		t.Fatalf("why = %q, want foreign_work (explicit block honored)", got)
 	}
 }
 

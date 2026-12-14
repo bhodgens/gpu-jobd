@@ -73,8 +73,8 @@ type Job struct {
 	StallAfterS           *int64 // stall threshold; NULL = no stall watchdog
 	NotifyURL             string // webhook target for terminal state ('' = none, migration 005)
 	NotifyState           string // none|pending|sent|failed (migration 005)
-	CleanupOrphans        bool   // post-exit process-group cleanup (migration 006)
-	ForeignPolicy         string // block|fit|ignore — foreign occupancy policy (migration 007)
+	CleanupOrphans        bool   // post-exit process-group cleanup (migration 006; api-layer submit default is true since brief R, store keeps persisting exactly what is set)
+	ForeignPolicy         string // block|fit|ignore — foreign occupancy policy (migration 007; CreateJob resolves '' to 'fit' since brief R, except legacy allow_foreign -> ignore)
 	FitMarginMB           int64  // policy=fit: MB required below live vram_free_mb (migration 007)
 	State                 string // queued|admitted|running|done|failed|canceled|preempted|timed_out
 	HostID                *int64

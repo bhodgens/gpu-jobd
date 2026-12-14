@@ -26,27 +26,40 @@ Create a job.
       "priority": "normal",
       "submitter": "hermes-session-sa-1",
       "notify_url": null,
-      "cleanup_orphans": false,
-      "foreign_policy": "block",
-      "fit_margin_mb": 2048
+      "cleanup_orphans": true,
+      "foreign_policy": "fit",
+      "fit_margin_mb": 2048,
+      "cpu_only": false
     }
 
 Duplicate `idempotency_key` returns the original job, HTTP 200 with
 `duplicate: true`.
 
-`foreign_policy` (optional, migration 007, default `block`) replaces the
+#### Submit defaults (since 2026-12-14)
+
+| field | default | opt-out |
+|---|---|---|
+| `foreign_policy` | `fit` when unset | `--foreign-policy block` / explicit `"block"` (full fail-safe refusal) or `"ignore"` |
+| `cleanup_orphans` | `true` when absent | `"cleanup_orphans": false` in the body / `jobd submit --no-cleanup-orphans` |
+| `notify_url` | broker's `JOBD_NOTIFY_URL` env (fleet default, read once at serve start) | `--notify none` (case-insensitive sentinel) / `"notify_url": "none"` opts that job out; precedence explicit URL > `none` > env default |
+| `fit_margin_mb` | 2048 | explicit value |
+
+`foreign_policy` (optional, migration 007, default `fit`) replaces the
 legacy `requirements.allow_foreign` boolean with a three-way policy for
 devices a probe saw occupied by foreign compute processes:
 
 | policy | semantics |
 |---|---|
-| `block` (default) | any fresh foreign occupancy refuses the card (`why: foreign_work`; stale verdicts refuse fail-safe as `probe_stale`) |
-| `fit` | the card may host the job DESPITE foreign occupancy if the probe is fresh AND live `vram_free_mb - fit_margin_mb >= vram_each_mb`; insufficient headroom refuses with the new reason `foreign_fit`, stale/unknown probe data still refuses as `probe_stale` (fail-safe unchanged). `max_concurrent` and leases STILL bind under fit — the gpu-box-2 one-HIP-process rule survives via `max_concurrent` |
+| `fit` (default) | the card may host the job DESPITE foreign occupancy if the probe is fresh AND live `vram_free_mb - fit_margin_mb >= vram_each_mb`; insufficient headroom refuses with the new reason `foreign_fit`, stale/unknown probe data still refuses as `probe_stale` (fail-safe unchanged). `max_concurrent` and leases STILL bind under fit — the gpu-box-2 one-HIP-process rule survives via `max_concurrent` |
+| `block` (explicit opt-out) | any fresh foreign occupancy refuses the card (`why: foreign_work`; stale verdicts refuse fail-safe as `probe_stale`) |
 | `ignore` | foreign check skipped entirely (= old `allow_foreign: true`) |
 
 Legacy mapping: `requirements.allow_foreign=true` maps to `ignore` when
 `foreign_policy` is absent; an explicit `foreign_policy` wins when both are
-provided. `allow_foreign` stays accepted for API compat and is reflected in
+provided (the mapping takes precedence over the `fit` default). The SQLite
+column default stays `block` — rows rebuilt from pre-007 migrations keep
+their old semantics; only NEW creates resolve empty -> `fit`. `allow_foreign`
+stays accepted for API compat and is reflected in
 the job view alongside `foreign_policy` + `fit_margin_mb`. `fit_margin_mb`
 (int MB, default 2048) only matters under `fit`; it may also be posted
 inside `requirements` (top-level wins). CLI: `--foreign-policy
@@ -56,18 +69,50 @@ already netted out of `vram_free_mb` by the probe.
 
 `notify_url` (optional): on a terminal transition the broker POSTs a signed
 notification to this URL (see "Terminal notification" in
-docs/data-model.md). CLI: `--notify <url>`. Opt-in per job; unset means no
-back-channel for that job.
+docs/data-model.md). Fleet default: `JOBD_NOTIFY_URL` (http/https) set on
+the broker process — jobs that omit `notify_url` inherit it and land
+`notify_state: pending`. `--notify none` (or `"notify_url": "none"`,
+case-insensitive) is the explicit per-job opt-out (`notify_state: none`).
+Precedence: explicit URL > `none` > env default. CLI: `--notify <url>`.
 
-`cleanup_orphans` (optional, default false): when the job ends, the broker
+`cleanup_orphans` (optional, default true): when the job ends, the broker
 TERMs (then KILLs after the grace window) the job's process group, so
 daemonized children or stray launches do not linger on the devices as
-`foreign_work`. CLI: `--cleanup-orphans`. Trade-off: cleanup is per-job -
-orphans left by jobs *without* the flag still show up as `foreign_work`
+`foreign_work`. Absent from the body -> true; explicit `false` (or CLI
+`--no-cleanup-orphans`) disables it per job. `--cleanup-orphans` still
+works (redundant explicit true). Trade-off: cleanup is per-job -
+orphans left by jobs that opted *out* still show up as `foreign_work`
 and block admission on that card. Legacy note: jobs submitted before this
 field existed opted in by putting `"cleanup-orphans"` in
 `may_preempt_tags`; that tag convention is still honored for those rows
 but is deprecated for new submits. See the leases section.
+
+##### Requirements normalization and the zero-req rule (since 2026-12-14)
+
+The submit decoder is shape-strict (incident job 214: flat args silently
+decoded to zero requirements and admitted unleased):
+
+- **Flat keys are lifted.** Requirement keys sent at the top level
+  (`gpus`, `vram_each_mb`, `mem_mb`, `cpus`, `tags`, `host_pin`,
+  `allow_foreign`) with **no** `requirements` object are lifted into one
+  and the submit is accepted — but the job records a
+  `store_decision {action: "normalized", reason: "flat_requirements"}`
+  event so the broker log always shows the lift. A flat key *alongside* a
+  `requirements` object is ambiguous and rejected 400 (nest it); an
+  explicitly wrong-typed value (e.g. `"gpus": "one"`, nested or flat) is
+  a 400, never a silent zero.
+- **All-zero requirements on a non-cpu queue are rejected 400:**
+  `requirements are all zero; state what you need (gpus/vram/mem/cpus) or
+  submit to the cpu queue`. Zero in every dimension means `gpus == 0 &&
+  vram_each_mb == 0 && mem_mb == 0 && cpus == 0` with empty `tags` and
+  empty `host_pin` (`allow_foreign` is not a dimension). The `cpu` queue
+  with zero requirements stays legal.
+- **`cpu_only` (body field, default false)** is the deliberate bypass:
+  it permits an all-zero submit on a non-cpu queue. It is validation-only
+  — never stored, never echoed in the job view. CLI: `--cpu-only`.
+  MCP: `job_submit {cpu_only: true}` (the tool description teaches the
+  rule; the schema stays permissive since CLI/HTTP share the endpoint).
+  The CLI pre-checks the same rule client-side (exit 1, same sentence).
 
 Note: a job blocked by a card whose probe data is stale (older than the
 staleness threshold, or marked `stale` after a failed probe) gets reason
@@ -75,8 +120,8 @@ staleness threshold, or marked `stale` after a failed probe) gets reason
 stale occupancy data refuses fail-safe rather than silently inheriting a
 `foreign_work` block forever.
 
-CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy fit --fit-margin 2g --notify https://... --cleanup-orphans -- bash -lc '...'`
-MCP: `job_submit` (args `cleanup_orphans: true`, `foreign_policy`, `fit_margin_mb`)
+CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy block --fit-margin 2g --notify https://... --no-cleanup-orphans -- bash -lc '...'` (or `--cpu-only` to deliberately submit an unconstrained job to a non-cpu queue)
+MCP: `job_submit` (args `cleanup_orphans` (default true), `foreign_policy` (default fit), `fit_margin_mb`, `notify_url` (fleet default + `none`), `cpu_only` (zero-req bypass, validation-only))
 
 ### status / list
     GET /v1/jobs/{id}         # full record incl. events
@@ -177,15 +222,16 @@ MCP: `job_why_not_scheduled`
     POST /v1/leases/{id}/renew
 Used by supervisors that hold a slot outside a job (e.g. an inference server).
 
-Orphan cleanup: a job submitted with `cleanup_orphans: true` (API/CLI
-`--cleanup-orphans`/MCP) opts its processes into broker-side cleanup - when
-the job ends, the broker signals (TERM, then KILL after the grace window)
-its process group, so children or stray launches do not linger as
-`foreign_work`. The opt-in is per-job: cleanup only covers orphans
-attributable to jobs that asked for it. Orphans from jobs *without* it
+Orphan cleanup: jobs run with `cleanup_orphans` ON by default (since
+2026-12-14; absent in the body -> true) - when the job ends, the broker
+signals (TERM, then KILL after the grace window) its process group, so
+children or stray launches do not linger as `foreign_work`. Per-job
+opt-OUT: `"cleanup_orphans": false` (API/MCP) or
+`jobd submit --no-cleanup-orphans` (CLI) disables it - orphan cleanup then
+only covers jobs that did not opt out. Orphans from opted-out jobs
 remain visible as `foreign_work` and keep refusing new admission on that
-card - operator-protected long-runners stay untouched, but a plain job's
-strays must be cleaned up manually. Legacy: the pre-migration-006
+card - operator-protected long-runners stay untouched, but an opted-out
+job's strays must be cleaned up manually. Legacy: the pre-migration-006
 convention of putting `"cleanup-orphans"` in `may_preempt_tags` is still
 accepted on submit and honored for old rows, but is deprecated.
 CLI: `jobd lease acquire|release|renew|list [--state held]`
