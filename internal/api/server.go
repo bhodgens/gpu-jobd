@@ -16,33 +16,60 @@ import (
 	"gpu-jobd/internal/store"
 )
 
-// NewServer returns an *http.Server with the /v1 routes wired to svc. It
-// does NOT listen: callers run ListenAndServe themselves (tests use the
+// NewServer returns an *http.Server with the /v1 routes wired to svc,
+// plus the web UI endpoints of web-contract.md (see web.go): /login,
+// /logout, the embedded SPA under /, and the auth-gated /web/api/*
+// proxy. Raw /v1/* stays unauthenticated for CLI/MCP clients. It does
+// NOT listen: callers run ListenAndServe themselves (tests use the
 // Handler with httptest).
 func NewServer(svc *Service, addr string) *http.Server {
+	// apiMux carries the public /v1 route table; the outer mux re-exports
+	// it verbatim (raw /v1/* for CLI/MCP) and also uses it as the
+	// in-process target of the auth-gated /web/api proxy, so the SPA
+	// never makes a real network hop.
 	mux := http.NewServeMux()
+	apiMux := http.NewServeMux()
 
-	mux.HandleFunc("POST /v1/jobs", svc.handleJobSubmit)
-	mux.HandleFunc("GET /v1/jobs", svc.handleJobList)
-	mux.HandleFunc("GET /v1/jobs/{id}", svc.handleJobGet)
-	mux.HandleFunc("GET /v1/jobs/{id}/estimate", svc.handleJobEstimate)
-	mux.HandleFunc("POST /v1/jobs/{id}/cancel", svc.handleJobCancel)
-	mux.HandleFunc("POST /v1/jobs/{id}/beat", svc.handleJobBeat)
-	mux.HandleFunc("POST /v1/jobs/{id}/move", svc.handleJobMove)
-	mux.HandleFunc("GET /v1/jobs/{id}/logs", svc.handleJobLogs)
-	mux.HandleFunc("GET /v1/jobs/{id}/why", svc.handleJobWhy)
-	mux.HandleFunc("GET /v1/events", svc.handleEvents)
-	mux.HandleFunc("GET /v1/hosts", svc.handleHosts)
-	mux.HandleFunc("POST /v1/hosts", svc.handleHostRegister)
-	mux.HandleFunc("GET /v1/devices", svc.handleDevices)
-	mux.HandleFunc("POST /v1/devices/{ext_id}/config", svc.handleDeviceConfig)
-	mux.HandleFunc("POST /v1/leases", svc.handleLeaseAcquire)
-	mux.HandleFunc("POST /v1/leases/{id}/release", svc.handleLeaseRelease)
-	mux.HandleFunc("POST /v1/leases/{id}/renew", svc.handleLeaseRenew)
-	mux.HandleFunc("POST /v1/fences", svc.handleFenceSet)
-	mux.HandleFunc("POST /v1/fences/{id}/clear", svc.handleFenceClear)
+	apiMux.HandleFunc("POST /v1/jobs", svc.handleJobSubmit)
+	apiMux.HandleFunc("GET /v1/jobs", svc.handleJobList)
+	apiMux.HandleFunc("GET /v1/jobs/{id}", svc.handleJobGet)
+	apiMux.HandleFunc("GET /v1/jobs/{id}/estimate", svc.handleJobEstimate)
+	apiMux.HandleFunc("POST /v1/jobs/{id}/cancel", svc.handleJobCancel)
+	apiMux.HandleFunc("POST /v1/jobs/{id}/beat", svc.handleJobBeat)
+	apiMux.HandleFunc("POST /v1/jobs/{id}/move", svc.handleJobMove)
+	apiMux.HandleFunc("GET /v1/jobs/{id}/logs", svc.handleJobLogs)
+	apiMux.HandleFunc("GET /v1/jobs/{id}/why", svc.handleJobWhy)
+	apiMux.HandleFunc("GET /v1/events", svc.handleEvents)
+	apiMux.HandleFunc("GET /v1/hosts", svc.handleHosts)
+	apiMux.HandleFunc("POST /v1/hosts", svc.handleHostRegister)
+	apiMux.HandleFunc("GET /v1/devices", svc.handleDevices)
+	apiMux.HandleFunc("POST /v1/devices/{ext_id}/config", svc.handleDeviceConfig)
+	apiMux.HandleFunc("POST /v1/leases", svc.handleLeaseAcquire)
+	apiMux.HandleFunc("POST /v1/leases/{id}/release", svc.handleLeaseRelease)
+	apiMux.HandleFunc("POST /v1/leases/{id}/renew", svc.handleLeaseRenew)
+	apiMux.HandleFunc("POST /v1/fences", svc.handleFenceSet)
+	apiMux.HandleFunc("POST /v1/fences/{id}/clear", svc.handleFenceClear)
 
-	return &http.Server{Addr: addr, Handler: mux}
+	// Web UI: sessions, embedded SPA on mux; /web/api proxy via wh.
+	wh := svc.mountWeb(mux, apiMux)
+
+	// Top-level dispatcher. Raw /v1/* stays public and unchanged for
+	// CLI/MCP clients; /web/api/* is auth-gated then proxied in-process.
+	// These prefixes bypass the ServeMux because Go's mux rejects an
+	// any-method "/v1/" or "/web/api/" pattern alongside "GET /" as a
+	// cross-method conflict.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/"):
+			apiMux.ServeHTTP(w, r)
+		case strings.HasPrefix(r.URL.Path, "/web/api/"):
+			wh.serveWeb(w, r)
+		default:
+			mux.ServeHTTP(w, r)
+		}
+	})
+
+	return &http.Server{Addr: addr, Handler: handler}
 }
 
 // ---------------------------------------------------------------- helpers

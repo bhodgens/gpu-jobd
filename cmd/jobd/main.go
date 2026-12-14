@@ -128,6 +128,9 @@ func serveRun(argv []string) int {
 	go func() { loopErr <- svc.ServeLoop(ctx) }()
 
 	fmt.Fprintf(os.Stdout, "jobd serve: listening on %s (transport=%s db=%s)\n", *addr, *tr, *db)
+	// Web UI notice (contract W1): literal per brief — never reveals
+	// whether JOBD_WEB_PASS was overridden.
+	fmt.Fprintf(os.Stdout, "jobd serve: web UI: http://%s/ (user from env, default admin)\n", *addr)
 	select {
 	case err := <-errCh:
 		fmt.Fprintf(os.Stdout, "jobd serve: %v\n", err)
