@@ -58,7 +58,9 @@ logs-tail / detail-timeline / why per job, a hosts panel with
 register-and-probe, Fences and Leases panels listing everything the
 broker knows (clear/release/renew inline), and per-device config + fence
 management. Login is `admin`/`admin` by default, overridden via
-`JOBD_WEB_USER` / `JOBD_WEB_PASS`. The UI talks to the broker through an
+`JOBD_WEB_USER` / `JOBD_WEB_PASS`. Set both variables before exposing the
+broker on a LAN or the internet - the default credential is a local-only
+development convenience. The UI talks to the broker through an
 auth-gated proxy under `/web/api/*`; the raw `/v1/*` API stays open so
 CLI and MCP clients need no session cookies.
 

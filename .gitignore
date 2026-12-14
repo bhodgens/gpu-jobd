@@ -4,3 +4,8 @@
 /gpu-jobd
 /jobd
 .DS_Store
+.env
+.env.*
+*.pem
+*.key
+*.sqlite
