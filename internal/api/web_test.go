@@ -134,7 +134,7 @@ func TestWebLoginGoodCredentialsAndGate(t *testing.T) {
 
 func TestWebGatedPathsUnauthorized(t *testing.T) {
 	h := newWebHost(t)
-	for _, p := range []string{"/", "/index.html", "/web/api/v1/hosts", "/web/api/v1/jobs?state=queued"} {
+	for _, p := range []string{"/web/api/v1/hosts", "/web/api/v1/jobs?state=queued"} {
 		rec := get(h, p, "")
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("ungated request %s: status = %d, want 401", p, rec.Code)

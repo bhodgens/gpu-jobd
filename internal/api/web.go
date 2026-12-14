@@ -174,12 +174,16 @@ func (s *Service) mountWeb(mux, apiMux *http.ServeMux) *webHandler {
 	mux.HandleFunc("POST /login", wh.handleLogin)
 	mux.HandleFunc("POST /logout", wh.handleLogout)
 
-	// Static assets. app.js/style.css are intentionally ungated so the
-	// SPA login screen can render before authentication (see header).
+	// Static assets. index.html (the SPA shell) is intentionally UNGATED:
+	// it is static markup with no data, and gating it made plain browser
+	// navigations render raw 401 JSON instead of the login form (seen
+	// 2026-12-13: user hit "unauthorized" at /). All data flows through
+	// the gated /web/api/* proxy, so the shell leak is limited to the UI
+	// source itself; the SPA probes auth on load and shows login on 401.
+	mux.HandleFunc("GET /", wh.serveAsset)
+	mux.HandleFunc("GET /index.html", wh.serveAsset)
 	mux.HandleFunc("GET /app.js", wh.serveAsset)
 	mux.HandleFunc("GET /style.css", wh.serveAsset)
-	mux.Handle("GET /", wh.requireAuth(wh.static))
-	mux.Handle("GET /index.html", wh.requireAuth(wh.static))
 
 	return wh
 }
