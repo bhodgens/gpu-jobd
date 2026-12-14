@@ -73,6 +73,7 @@ type Job struct {
 	StallAfterS           *int64 // stall threshold; NULL = no stall watchdog
 	NotifyURL             string // webhook target for terminal state ('' = none, migration 005)
 	NotifyState           string // none|pending|sent|failed (migration 005)
+	CleanupOrphans        bool   // post-exit process-group cleanup (migration 006)
 	State                 string // queued|admitted|running|done|failed|canceled|preempted|timed_out
 	HostID                *int64
 	DeviceIDs             []string

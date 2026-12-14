@@ -373,6 +373,7 @@ func cmdSubmit(argv []string) int {
 	idem := fs.String("idempotency-key", "", "idempotency key")
 	submitter := fs.String("submitter", "", "submitter identity")
 	notify := fs.String("notify", "", "webhook URL POSTed the job's terminal state (http/https)")
+	cleanupOrphans := fs.Bool("cleanup-orphans", false, "after the job exits, broker TERM then KILL (after grace) its process group so stray children don't linger as foreign_work")
 	cmd, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse
@@ -458,6 +459,7 @@ func cmdSubmit(argv []string) int {
 		"priority":         *priority,
 		"submitter":        *submitter,
 		"notify_url":       *notify,
+		"cleanup_orphans":  *cleanupOrphans,
 	}
 	b, err := json.Marshal(body)
 	if err != nil {

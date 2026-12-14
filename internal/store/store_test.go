@@ -173,8 +173,8 @@ func TestSchemaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query meta schema_version error = %v, want nil", err)
 	}
-	if version != "005" {
-		t.Fatalf("schema_version = %q, want %q", version, "005")
+	if version != "006" {
+		t.Fatalf("schema_version = %q, want %q", version, "006")
 	}
 
 	// The embedded migration list must exist and be ordered.

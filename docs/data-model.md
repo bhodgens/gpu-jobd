@@ -60,7 +60,8 @@ fail-safe refusal that is explicitly labeled, never a silent
 | est_duration_s | user estimate; replaced by signature median once history exists |
 | not_before | earliest start time (UTC); job holds position but cannot start earlier |
 | depends_on | job id; this job starts only after that one reaches a terminal state |
-| may_preempt_tags | e.g. `interruptible`; when at queue front and due, holder is asked to release. Convention value `cleanup-orphans`: broker TERM/KILLs processes still running on the job's devices after the job ends (opt-in per job; orphans from untagged jobs still surface as `foreign_work`) |
+| may_preempt_tags | e.g. `interruptible`; when at queue front and due, holder is asked to release. Legacy note: the value `cleanup-orphans` used to be the orphan-cleanup opt-in convention; it is still accepted and honored on old rows but superseded by the `cleanup_orphans` column |
+| cleanup_orphans | 0 or 1 (migration 006): after the job's wrapper exits, the broker TERM/KILLs its process group so stray children don't linger as `foreign_work`; opt-in per job, default 0 |
 | deadline_s | hard cap; expiry -> TERM, grace, KILL -> state `timed_out` |
 | stall_after_s | inactivity cap: no `beat`/started activity for this long -> same TERM/KILL escalation -> `timed_out` |
 | last_beat_at | last heartbeat time (POST /v1/jobs/{id}/beat or `jobd beat`) |

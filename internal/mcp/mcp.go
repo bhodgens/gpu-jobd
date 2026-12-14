@@ -390,7 +390,8 @@ func num() map[string]any { return map[string]any{"type": "number"} }
 func arr() map[string]any {
 	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 }
-func obj() map[string]any { return map[string]any{"type": "object"} }
+func obj() map[string]any   { return map[string]any{"type": "object"} }
+func bool_() map[string]any { return map[string]any{"type": "boolean"} }
 
 // schema builds an object inputSchema with the given properties and
 // required keys.
@@ -434,6 +435,7 @@ var allTools = []tool{
 			"priority":         str(),
 			"submitter":        str(),
 			"notify_url":       str(),
+			"cleanup_orphans":  bool_(),
 			"actor":            str(),
 		}, "queue", "command"),
 		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {

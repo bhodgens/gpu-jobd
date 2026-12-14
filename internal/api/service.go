@@ -75,7 +75,8 @@ type SubmitRequest struct {
 	MayPreemptTags []string           `json:"may_preempt_tags,omitempty"`
 	Priority       string             `json:"priority,omitempty"`
 	Submitter      string             `json:"submitter"`
-	NotifyURL      string             `json:"notify_url,omitempty"` // webhook POSTed on terminal state (migration 005)
+	NotifyURL      string             `json:"notify_url,omitempty"`      // webhook POSTed on terminal state (migration 005)
+	CleanupOrphans bool               `json:"cleanup_orphans,omitempty"` // TERM/KILL the job's process group after exit (migration 006)
 }
 
 // JobView is a job record plus its event log. The embedded Job carries
@@ -156,6 +157,7 @@ func (v JobView) MarshalJSON() ([]byte, error) {
 	}
 	m["notify_url"] = v.NotifyURL
 	m["notify_state"] = v.NotifyState
+	m["cleanup_orphans"] = v.CleanupOrphans
 	m["may_preempt_tags"] = v.MayPreemptTags
 	if len(v.MayPreemptTags) == 0 {
 		m["may_preempt_tags"] = []string{}
@@ -202,6 +204,7 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 		Priority:       req.Priority,
 		Submitter:      req.Submitter,
 		NotifyURL:      req.NotifyURL,
+		CleanupOrphans: req.CleanupOrphans,
 		State:          "queued",
 		QueuedAt:       now,
 		CreatedAt:      now,

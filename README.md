@@ -71,11 +71,13 @@ lease_renew, fence_set, fence_clear, events.
   agent blocks client-side until the job turns terminal (or the timeout
   elapses, returning the current state with `timed_out_wait`) instead of
   burning turns polling `job_status`.
-- `cleanup-orphans` in `may_preempt_tags` (submit flag / API field): when
-  the tagged job ends, the broker TERMs - then KILLs after the grace
-  window - any processes still running on the devices it held, so stray
-  children don't linger as `foreign_work`. Opt-in per job: orphans left
-  by untagged jobs still show up as `foreign_work` and block admission.
+- `jobd submit --cleanup-orphans` (API field `cleanup_orphans`, migration
+  006): when the job ends, the broker TERMs - then KILLs after the grace
+  window - the job's process group, so stray children don't linger as
+  `foreign_work`. Opt-in per job: orphans left by jobs without the flag
+  still show up as `foreign_work` and block admission. (The legacy
+  `cleanup-orphans` value in `may_preempt_tags` still works for jobs
+  submitted before the flag existed.)
 
 ## Quick start
 

@@ -129,6 +129,7 @@ type submitBodyIn struct {
 	Priority       string           `json:"priority"`
 	Submitter      string           `json:"submitter"`
 	NotifyURL      string           `json:"notify_url"`
+	CleanupOrphans bool             `json:"cleanup_orphans"`
 }
 
 // toSubmitRequest maps the decoded body to the pinned SubmitRequest.
@@ -156,6 +157,7 @@ func (b submitBodyIn) toSubmitRequest() SubmitRequest {
 		Priority:       b.Priority,
 		Submitter:      b.Submitter,
 		NotifyURL:      b.NotifyURL,
+		CleanupOrphans: b.CleanupOrphans,
 	}
 }
 

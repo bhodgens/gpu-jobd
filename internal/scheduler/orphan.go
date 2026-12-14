@@ -10,11 +10,12 @@ package scheduler
 //
 // DESIGN (owned-orphans + opt-in, never default-kill — default cleanup
 // would break intentional daemonize patterns):
-//   - A job opts in via the tag convention MayPreemptTags contains
-//     "cleanup-orphans". store.Job has no dedicated column yet (this rides
-//     existing data; a real `cleanup` column is a follow-up candidate once
-//     sibling migrations settle). The tag string is not a lease tag, so it
-//     never matches a held lease's tags and does not alter preemption.
+//   - A job opts in via the first-class store.Job.CleanupOrphans column
+//     (migration 006, API/CLI/MCP `cleanup_orphans`). The legacy tag
+//     convention (MayPreemptTags contains "cleanup-orphans") is still
+//     honored so rows written before the column keep their behavior. The
+//     tag string is not a lease tag, so it never matches a held lease's
+//     tags and does not alter preemption.
 //   - The cleanup seam is the OPTIONAL transport.GroupKiller interface,
 //     discovered by type assertion. Transports that do not implement it
 //     (a future resident-worker backend that owns its own process tree, or
@@ -48,13 +49,22 @@ import (
 	"gpu-jobd/internal/transport"
 )
 
-// orphanCleanupTag is the MayPreemptTags value a job carries to opt in to
-// post-exit process-group cleanup (documented convention until a real
-// store column lands).
+// orphanCleanupTag is the legacy MayPreemptTags value a job carried to opt
+// in to post-exit process-group cleanup. Migration 006 promoted this to the
+// first-class store.Job.CleanupOrphans column; the tag is still honored so
+// jobs submitted before the column existed keep their cleanup behavior.
 const orphanCleanupTag = "cleanup-orphans"
 
-// wantsOrphanCleanup reports whether j opted in via the tag convention.
+// wantsOrphanCleanup reports whether j opted in to post-exit process-group
+// cleanup: via the first-class CleanupOrphans column (migration 006) or,
+// for legacy jobs, via the may_preempt_tags convention.
 func wantsOrphanCleanup(j *store.Job) bool {
+	if j.CleanupOrphans {
+		return true
+	}
+	// Legacy deprecation: pre-006 jobs opted in by stuffing the magic
+	// string into may_preempt_tags. Kept so old rows keep working; new
+	// submitters should use the cleanup_orphans field instead.
 	for _, t := range j.MayPreemptTags {
 		if t == orphanCleanupTag {
 			return true

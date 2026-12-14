@@ -25,7 +25,8 @@ Create a job.
       "may_preempt_tags": [],
       "priority": "normal",
       "submitter": "hermes-session-sa-1",
-      "notify_url": null
+      "notify_url": null,
+      "cleanup_orphans": false
     }
 
 Duplicate `idempotency_key` returns the original job, HTTP 200 with
@@ -36,13 +37,15 @@ notification to this URL (see "Terminal notification" in
 docs/data-model.md). CLI: `--notify <url>`. Opt-in per job; unset means no
 back-channel for that job.
 
-`may_preempt_tags` doubles as an opt-in convention for orphan cleanup:
-include `"cleanup-orphans"` to have the broker TERM (then KILL after the
-grace window) any processes it finds still running on your devices after
-your job ends, instead of leaving them as `foreign_work`. Trade-off:
-cleanup is scoped to jobs that carry the tag - orphans left by jobs
-*without* it still show up as `foreign_work` and block admission on that
-card. See the leases section.
+`cleanup_orphans` (optional, default false): when the job ends, the broker
+TERMs (then KILLs after the grace window) the job's process group, so
+daemonized children or stray launches do not linger on the devices as
+`foreign_work`. CLI: `--cleanup-orphans`. Trade-off: cleanup is per-job -
+orphans left by jobs *without* the flag still show up as `foreign_work`
+and block admission on that card. Legacy note: jobs submitted before this
+field existed opted in by putting `"cleanup-orphans"` in
+`may_preempt_tags`; that tag convention is still honored for those rows
+but is deprecated for new submits. See the leases section.
 
 Note: a job blocked by a card whose probe data is stale (older than the
 staleness threshold, or marked `stale` after a failed probe) gets reason
@@ -50,8 +53,8 @@ staleness threshold, or marked `stale` after a failed probe) gets reason
 stale occupancy data refuses fail-safe rather than silently inheriting a
 `foreign_work` block forever.
 
-CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign --notify https://... -- bash -lc '...'`
-MCP: `job_submit`
+CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign --notify https://... --cleanup-orphans -- bash -lc '...'`
+MCP: `job_submit` (arg `cleanup_orphans: true`)
 
 ### status / list
     GET /v1/jobs/{id}         # full record incl. events
@@ -144,15 +147,17 @@ MCP: `job_why_not_scheduled`
     POST /v1/leases/{id}/renew
 Used by supervisors that hold a slot outside a job (e.g. an inference server).
 
-Orphan-cleanup convention: a job that lists `"cleanup-orphans"` in
-`may_preempt_tags` opts its processes into broker-side cleanup - when the
-job ends, the broker signals (TERM, then KILL after the grace window) any
-processes still running on the devices it held, so children or stray
-launches do not linger as `foreign_work`. The convention is per-job:
-cleanup only covers orphans attributable to jobs that carry the tag.
-Orphans from jobs *without* it remain visible as `foreign_work` and keep
-refusing new admission on that card - operator-protected long-runners stay
-untouched, but a plain job's strays must be cleaned up manually.
+Orphan cleanup: a job submitted with `cleanup_orphans: true` (API/CLI
+`--cleanup-orphans`/MCP) opts its processes into broker-side cleanup - when
+the job ends, the broker signals (TERM, then KILL after the grace window)
+its process group, so children or stray launches do not linger as
+`foreign_work`. The opt-in is per-job: cleanup only covers orphans
+attributable to jobs that asked for it. Orphans from jobs *without* it
+remain visible as `foreign_work` and keep refusing new admission on that
+card - operator-protected long-runners stay untouched, but a plain job's
+strays must be cleaned up manually. Legacy: the pre-migration-006
+convention of putting `"cleanup-orphans"` in `may_preempt_tags` is still
+accepted on submit and honored for old rows, but is deprecated.
 CLI: `jobd lease acquire|release|renew`
 MCP: `lease_acquire`, `lease_release`, `lease_renew`
 
@@ -169,7 +174,7 @@ job_move, job_logs, job_why_not_scheduled, job_beat, hosts, devices,
 device_config, lease_acquire, lease_release, lease_renew, fence_set,
 fence_clear, events
 (19 tools). Submit arguments include deadline_s, stall_after_s, notify_url,
-and requirements.allow_foreign; job_wait blocks client-side until the job
+cleanup_orphans, and requirements.allow_foreign; job_wait blocks client-side until the job
 turns terminal or its timeout_s elapses (see the wait verb above);
 lease_acquire includes expires_in_s; device_config sets max_concurrent and
 tags.

@@ -15,7 +15,7 @@ const jobCols = `id, idempotency_key, queue, requirements, command, is_shell,
 	submitter, priority, est_duration_s, signature, not_before, depends_on,
 	may_preempt_tags, deadline_s, last_beat_at, stall_after_s, state, host_id,
 	device_ids, remote_pid, log_path, exit_code, started_at, ended_at,
-	queued_at, created_at, notify_url, notify_state`
+	queued_at, created_at, notify_url, notify_state, cleanup_orphans`
 
 // scanJob scans one job row. command/device_ids/may_preempt_tags are JSON
 // columns; requirements is a JSON object.
@@ -23,6 +23,7 @@ func scanJob(row rowScanner) (*Job, error) {
 	var j Job
 	var idemKey, reqJSON, cmdJSON, mayPreempt, deviceIDs string
 	var isShell int
+	var cleanupOrphans int
 	var estDur, notBefore, dependsOn, deadline, lastBeat, stallAfter sql.NullInt64
 	var hostID sql.NullInt64
 	var remotePID sql.NullInt64
@@ -34,7 +35,7 @@ func scanJob(row rowScanner) (*Job, error) {
 		&mayPreempt, &deadline, &lastBeat, &stallAfter, &j.State, &hostID,
 		&deviceIDs, &remotePID,
 		&j.LogPath, &exitCode, &startedAt, &endedAt, &j.QueuedAt, &j.CreatedAt,
-		&j.NotifyURL, &j.NotifyState); err != nil {
+		&j.NotifyURL, &j.NotifyState, &cleanupOrphans); err != nil {
 		return nil, err
 	}
 
@@ -88,6 +89,7 @@ func scanJob(row rowScanner) (*Job, error) {
 		j.EndedAt = &v
 	}
 	j.MayPreemptTags = unmarshalStrings(mayPreempt)
+	j.CleanupOrphans = cleanupOrphans != 0
 	return &j, nil
 }
 
@@ -228,13 +230,13 @@ func (s *sqliteStore) CreateJob(j Job) (int64, error) {
 			 may_preempt_tags, deadline_s, last_beat_at, stall_after_s, state,
 			 host_id, device_ids, remote_pid,
 			 log_path, exit_code, started_at, ended_at, queued_at, created_at,
-			 notify_url, notify_state)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 notify_url, notify_state, cleanup_orphans)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			idemKey, queue, reqJSON, cmdJSON, boolInt(j.IsShell), j.Submitter,
 			priority, estDur, j.Signature, notBefore, dependsOn,
 			mayPreempt, deadline, lastBeat, stallAfter, state, hostID, deviceIDs, remotePID,
 			j.LogPath, exitCode, startedAt, endedAt, j.QueuedAt, j.CreatedAt,
-			j.NotifyURL, notifyState)
+			j.NotifyURL, notifyState, boolInt(j.CleanupOrphans))
 		if execErr != nil {
 			return execErr
 		}
@@ -417,12 +419,13 @@ func (s *sqliteStore) TransitionJob(id int64, from, to string, ts int64, mutator
 				may_preempt_tags = ?, deadline_s = ?, last_beat_at = ?,
 				stall_after_s = ?, host_id = ?, device_ids = ?,
 				remote_pid = ?, log_path = ?, exit_code = ?, started_at = ?,
-				ended_at = ?
+				ended_at = ?, cleanup_orphans = ?
 				WHERE id = ?`,
 				reqJSON, cmdJSON, boolInt(j.IsShell), j.Priority,
 				j.EstDurationS, j.Signature, j.NotBefore, j.DependsOn,
 				mayPreempt, j.DeadlineS, j.LastBeatAt, j.StallAfterS, hostID, deviceIDs,
 				remotePID, j.LogPath, exitCode, startedAt, endedAt,
+				boolInt(j.CleanupOrphans),
 				id); err != nil {
 				return fmt.Errorf("persist mutators: %w", err)
 			}
