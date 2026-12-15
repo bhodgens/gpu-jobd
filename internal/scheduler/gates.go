@@ -18,9 +18,19 @@ import (
 // and emits the store_decision event. Reasons are exactly the stable
 // documented set; details carry device ids, MB numbers, lease holders, and
 // pid summaries taken from store state (never literals).
+//
+// The why maps update on every call (the serve loop re-evaluates blocked
+// jobs every tick and the `why` endpoint must stay fresh), but the
+// store_decision event fires ONLY when the reason changes for that job
+// (brief N): per-tick identical refusals produced 14k events on one job
+// before the dedup.
 func (s *Scheduler) refuse(now, jobID int64, reason, detail string) {
 	s.why[jobID] = reason
 	s.whyDetail[jobID] = detail
+	if s.lastRefusal[jobID] == reason {
+		return
+	}
+	s.lastRefusal[jobID] = reason
 	s.recordDecision(now, jobID, reason)
 }
 
@@ -422,8 +432,8 @@ func (s *Scheduler) Estimate(jobID int64) (Estimate, error) {
 // WhyNotScheduled returns the last recorded refusal reason for jobID: one
 // of the stable documented strings ("no_fit", "fenced", "not_before",
 // "depends_on", "blocked_by_lease", "foreign_work", "probe_stale",
-// "foreign_fit", "runtime_mismatch"), or "" when the job has no recorded
-// refusal (admitted since, or never evaluated).
+// "foreign_fit", "runtime_mismatch", "unsatisfiable"), or "" when the job
+// has no recorded refusal (admitted since, or never evaluated).
 func (s *Scheduler) WhyNotScheduled(jobID int64) (string, error) {
 	return s.why[jobID], nil
 }

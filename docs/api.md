@@ -228,7 +228,7 @@ Why a job has not started.
 
 Stable reasons: `no_fit`, `fenced`, `not_before`, `depends_on`,
 `blocked_by_lease`, `foreign_work`, `probe_stale`, `foreign_fit`,
-`runtime_mismatch`.
+`runtime_mismatch`, `unsatisfiable`.
 `foreign_fit` (migration 007) is a policy=`fit` refusal: the live free
 minus the job's margin was insufficient, e.g.
 `needs 1 gpu(s) with 26000MB free each: candidate h1:gpu0: needs 26000MB + margin 4096MB, live free 30000MB (foreign pids: pid 777 vllm 2000MB)`.
@@ -236,8 +236,19 @@ minus the job's margin was insufficient, e.g.
 runtime excluded by `requirements.runtime`, e.g.
 `needs 1 gpu(s): candidate h1:gpu0 runs runtime "cuda", job requires requirements.runtime "rocm"`
 — a permanent hardware exclusion, not contention.
+`unsatisfiable` (brief N) means the job's requirements can never match ANY
+device in the fleet under the occupancy-free static filter (device kind,
+runtime, tag labels, vram_each vs card TOTAL) — the incident shape was
+`requirements.tags: ["cuda"]` when no device/host label contains it, e.g.
+`needs 1 gpu(s) with 10000MB each: no device in the fleet can ever match (static filter): tags="cuda" unmatched (known device tags: [none]; known host tags: [none]; runtimes: [cuda])`.
 Like `foreign_work`/`probe_stale`, neither a `foreign_fit` nor a
-`runtime_mismatch` refusal ever becomes a backfill capacity blocker.
+`runtime_mismatch` nor an `unsatisfiable` refusal ever becomes a backfill
+capacity blocker: later jobs flow around such heads instead of starving.
+Event churn (brief N): refusal `store_decision` events are recorded only
+when a job's refusal REASON CHANGES, not once per scheduler tick (the
+pre-fix per-tick writes produced 14,145 identical rows on one blocked job
+in 12.5h and a 1.2MB job_status payload). The `why` maps still refresh
+every tick, so `GET /v1/jobs/{id}/why` stays current.
 
 CLI: `jobd why <id>`
 MCP: `job_why_not_scheduled`

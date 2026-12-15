@@ -79,11 +79,20 @@ type Scheduler struct {
 	// why records the last admission-refusal reason per job from the
 	// stable set ("no_fit", "fenced", "not_before", "depends_on",
 	// "blocked_by_lease", "foreign_work", "probe_stale", "foreign_fit",
-	// "runtime_mismatch");
+	// "runtime_mismatch", "unsatisfiable");
 	// whyDetail the concrete store-derived detail (02-gates-eta owns that
 	// surface).
 	why       map[int64]string
 	whyDetail map[int64]string
+
+	// lastRefusal records the refusal reason whose store_decision event was
+	// last written per job (brief N). Refusal events are emitted only on a
+	// reason CHANGE: the serve loop re-evaluates every blocked job on
+	// every tick, and writing one event per tick produced 14,145 identical
+	// no_fit rows on one job in 12.5h (incident: 1.2MB job_status
+	// payload). Memory-only map, like canceling — a broker restart may
+	// re-record one event per job, which is fine.
+	lastRefusal map[int64]string
 
 	// canceling records jobs the user canceled while running (via Cancel,
 	// internal/scheduler/cancel.go); PollOnce settles them to canceled.
@@ -129,7 +138,7 @@ func New(st store.Store, tp transport.Transport, opts Options) *Scheduler {
 	if opts.IdleVRAMMarginMB <= 0 {
 		opts.IdleVRAMMarginMB = 256
 	}
-	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string), canceling: make(map[int64]bool), wdPending: make(map[int64]wdPending), groupKills: make(map[int64]groupCleanupPending)}
+	return &Scheduler{st: st, tp: tp, opt: opts, why: make(map[int64]string), whyDetail: make(map[int64]string), lastRefusal: make(map[int64]string), canceling: make(map[int64]bool), wdPending: make(map[int64]wdPending), groupKills: make(map[int64]groupCleanupPending)}
 }
 
 // WhyNotScheduled lives in gates.go (02-gates-eta) alongside WhyDetail;
@@ -292,7 +301,15 @@ func foreignPidSummary(procs []transport.ForeignProcess) string {
 type fleet struct {
 	hosts  []store.Host
 	byHost map[int64][]store.Device // host id -> gpu devices (store order)
-	fenced map[string]bool          // ext_id -> fenced (unexpired fence or flag)
+	// allHosts is the registry-wide host list (EVERY state, sorted by id)
+	// and allGpus every gpu row. The static unsatisfiability check (brief
+	// N) runs over them, not over hosts/byHost: host state, fences,
+	// leases, occupancy and live VRAM are all removable/dynamic inputs —
+	// only the stored requirement-vs-label shape decides "can never
+	// match".
+	allHosts []store.Host
+	allGpus  []store.Device
+	fenced   map[string]bool // ext_id -> fenced (unexpired fence or flag)
 	// foreign maps ext_id -> probe-reported foreign pid summary for
 	// devices currently occupied by compute the broker does not manage.
 	foreign map[string]string
@@ -320,6 +337,8 @@ func (s *Scheduler) loadFleet(now int64) (*fleet, error) {
 	if err != nil {
 		return nil, fmt.Errorf("scheduler: ListHosts: %w", err)
 	}
+	f.allHosts = hosts
+	sort.Slice(f.allHosts, func(i, j int) bool { return f.allHosts[i].ID < f.allHosts[j].ID })
 	for _, h := range hosts {
 		if h.State == "up" {
 			f.hosts = append(f.hosts, h)
@@ -333,6 +352,7 @@ func (s *Scheduler) loadFleet(now int64) (*fleet, error) {
 	}
 	for _, d := range devices {
 		if d.Kind == "gpu" {
+			f.allGpus = append(f.allGpus, d)
 			f.byHost[d.HostID] = append(f.byHost[d.HostID], d)
 		}
 		if d.Fenced {
@@ -702,6 +722,17 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 				continue
 			}
 
+			// Static-unsatisfiability filter (brief N): a job whose
+			// requirements can never match ANY device in the registry
+			// (e.g. tags=["cuda"] when no label universe contains it)
+			// refuses as 'unsatisfiable' and, exactly like the fence
+			// precedent, registers NO backfill blocker — later jobs flow
+			// around it instead of starving behind an impossible head.
+			if detail, bad := f.staticUnsat(j); bad {
+				s.refuse(now, j.ID, reasonUnsatisfiable, detail)
+				continue
+			}
+
 			// Queue-front jobs declaring may_preempt_tags resolve
 			// lease conflicts first ("3am model swap"): holds their
 			// tags can touch are revoked (audited), untouchable
@@ -847,6 +878,9 @@ func (s *Scheduler) admitJob(j *store.Job, out fitOutcome, now int64) error {
 	if err != nil {
 		return fmt.Errorf("scheduler: admit job %d: %w", j.ID, err)
 	}
+	// Fresh refusal-dedup slate (brief N): if this job is ever re-queued,
+	// its next refusal records an event even if it repeats an old reason.
+	delete(s.lastRefusal, j.ID)
 	s.logEvent(store.Event{
 		Ts: now, Actor: "scheduler", Type: "job_admitted",
 		EntityType: "job", EntityID: j.ID,

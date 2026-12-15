@@ -11,7 +11,8 @@ package scheduler_test
 //
 //	"no_fit", "fenced", "not_before", "depends_on", "blocked_by_lease"
 //
-// consumed later by 02-gates-eta.md / the `why` surface.
+// plus "unsatisfiable" (brief N). Consumed later by 02-gates-eta.md / the
+// `why` surface.
 
 import (
 	"context"
@@ -41,10 +42,12 @@ const (
 func iptr(v int64) *int64 { return &v }
 
 // stableReason reports whether reason is one of the stable documented
-// why-not-scheduled strings.
+// why-not-scheduled strings. (Brief N: "unsatisfiable" joins the set; the
+// later reasons foreign_work/probe_stale/foreign_fit/runtime_mismatch are
+// asserted directly by their own suites and were never added here.)
 func stableReason(reason string) bool {
 	switch reason {
-	case "no_fit", "fenced", "not_before", "depends_on", "blocked_by_lease":
+	case "no_fit", "fenced", "not_before", "depends_on", "blocked_by_lease", "unsatisfiable":
 		return true
 	}
 	return false
@@ -206,7 +209,7 @@ func (f *fixture) why(t *testing.T, id int64) string {
 		t.Fatalf("WhyNotScheduled(%d) error = %v", id, err)
 	}
 	if !stableReason(reason) {
-		t.Fatalf("WhyNotScheduled(%d) = %q, want a stable reason string (no_fit|fenced|not_before|depends_on|blocked_by_lease)", id, reason)
+		t.Fatalf("WhyNotScheduled(%d) = %q, want a stable reason string (no_fit|fenced|not_before|depends_on|blocked_by_lease|unsatisfiable)", id, reason)
 	}
 	return reason
 }
@@ -285,6 +288,11 @@ func TestFitCheck(t *testing.T) {
 		}
 	})
 
+	// SANCTIONED (brief N): this assertion encoded the OLD no_fit
+	// classification of a head whose VRAM demand exceeds every known card
+	// total. That is precisely the static-unsatisfiable case brief N
+	// moves to its own stable reason (and out of the backfill-blocker
+	// role); the demand itself is unchanged.
 	t.Run("VRAM demand above any device stays queued", func(t *testing.T) {
 		f := newFixture(t)
 		id := f.submit(t, jobSpec{gpus: 1, vramEachMB: 64000})
@@ -292,8 +300,8 @@ func TestFitCheck(t *testing.T) {
 			t.Fatalf("job %d (64GB VRAM each) admitted; no device has that much", id)
 		}
 		f.requireState(t, id, "queued")
-		if got := f.why(t, id); got != "no_fit" {
-			t.Fatalf("WhyNotScheduled = %q, want \"no_fit\"", got)
+		if got := f.why(t, id); got != "unsatisfiable" {
+			t.Fatalf("WhyNotScheduled = %q, want \"unsatisfiable\" (brief N static filter)", got)
 		}
 	})
 }

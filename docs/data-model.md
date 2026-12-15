@@ -166,6 +166,22 @@ read the same route.
 - Priorities set initial position; they never reorder a live queue.
 - `not_before` gates start time but holds the position; a job that cannot
   start yet does not block backfill jobs that fit and finish in time.
+- Static unsatisfiability (brief N): before fitting, each queued job is
+  tested against the occupancy-free placement filter over the whole device
+  registry (gpu kind, `requirements.runtime` vs device runtime, every
+  required tag present in a device/host label, `vram_each_mb` <= some card
+  total). If no device could EVER match — the incident shape was
+  `tags: ["cuda"]`, since tags are operator labels and probes never set
+  them — the job refuses with the distinct stable reason `unsatisfiable`
+  naming the offending dimension, and like a fenced head it registers NO
+  backfill blocker: later jobs flow around it instead of starving behind a
+  queue that can never move. A `host_pin` to a DOWN host is NOT
+  unsatisfiable (the host can return) and keeps `no_fit`.
+- Refusal audit: a `store_decision` refusal event is recorded only when a
+  job's refusal REASON CHANGES, not once per scheduler tick (pre-brief-N
+  per-tick writes bloated one blocked job to 14,145 events / 1.2MB job
+  status payloads). The in-memory dedup map resets per broker process; a
+  restart re-records at most one event per job.
 
 ## Selection model
 

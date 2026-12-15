@@ -120,6 +120,11 @@ CLI and MCP clients need no session cookies.
   a card's probe data goes stale (failed probe, or older than the
   staleness threshold), the scheduler refuses with `probe_stale` instead
   of inheriting a silent `foreign_work` block forever.
+- A head job whose requirements can never match any device under the
+  static filter (an unknown tag, VRAM above every card's total) reports
+  `unsatisfiable`, never blocks the queue behind it, and its refusal is
+  event-logged only when the reason changes — the tick loop no longer
+  writes one store_decision row per poll for every blocked job.
 - `--notify <url>` (submit) adds a completion back-channel: on a terminal
   transition the broker POSTs `{job_id, state, exit_code, queue,
   submitter, ended_at, signature}` to that URL (5 attempts, 5s tick;
