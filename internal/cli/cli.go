@@ -364,12 +364,13 @@ func prettyTime(s *int64) string {
 // ---------------------------------------------------------------- submit
 
 type reqFlags struct {
-	gpus  int
-	vram  string
-	memMB int64
-	cpus  int
-	tags  string
-	pin   string
+	gpus    int
+	vram    string
+	memMB   int64
+	cpus    int
+	tags    string
+	pin     string
+	runtime string
 }
 
 func cmdSubmit(argv []string) int {
@@ -382,6 +383,7 @@ func cmdSubmit(argv []string) int {
 	fs.IntVar(&rf.cpus, "cpus", 0, "CPU cores required")
 	fs.StringVar(&rf.tags, "tags", "", "comma-separated requirement tags")
 	fs.StringVar(&rf.pin, "host-pin", "", "pin to one host name")
+	fs.StringVar(&rf.runtime, "runtime", "", "require a GPU device runtime (cuda|rocm|none); empty = any (brief M)")
 	queue := fs.String("queue", "default", "queue name")
 	est := fs.String("est", "", "estimated duration (45m | 2700s | 2h)")
 	deadline := fs.String("deadline", "", "hard runtime limit (45m | 2700s | 2h); past it the watchdog TERM/KILLs the job")
@@ -483,9 +485,14 @@ func cmdSubmit(argv []string) int {
 	// client-side so `jobd submit -- bash` fails at exit 1 with guidance
 	// instead of a round-trip; the server enforces the same rule. A
 	// deliberately unconstrained non-cpu-queue submit opts in with
-	// --cpu-only, which sets the validation-only cpu_only body field.
+	// --cpu-only, which sets the validation-only body field.
+	// --runtime counts as a dimension (brief M).
+	if rf.runtime != "" && rf.runtime != "cuda" && rf.runtime != "rocm" && rf.runtime != "none" {
+		fmt.Fprintf(os.Stdout, "jobd submit: bad --runtime %q (want cuda|rocm|none)\n", rf.runtime)
+		return exitUse
+	}
 	reqZero := rf.gpus == 0 && vramMB == 0 && rf.memMB == 0 && rf.cpus == 0 &&
-		rf.tags == "" && rf.pin == ""
+		rf.tags == "" && rf.pin == "" && rf.runtime == ""
 	if reqZero && *queue != "cpu" && !*cpuOnly {
 		fmt.Fprintf(os.Stdout, "jobd submit: %s\n", api.ZeroRequirementsMessage)
 		return exitUse
@@ -501,6 +508,7 @@ func cmdSubmit(argv []string) int {
 			"cpus":          rf.cpus,
 			"tags":          parseComma(rf.tags),
 			"host_pin":      rf.pin,
+			"runtime":       rf.runtime,
 			"allow_foreign": *allowForeign,
 		},
 		"command":          cmd,

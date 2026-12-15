@@ -56,6 +56,7 @@ type Requirements struct {
 	CPUs         int
 	Tags         []string
 	HostPin      string // "" = any host
+	Runtime      string // "" = any; "cuda"|"rocm"|"none" = exact-match device.Runtime placement constraint (brief M)
 	AllowForeign bool   `json:"allow_foreign,omitempty"` // legacy opt in to devices with foreign occupancy (wire name per docs/data-model.md migration-002 note); store.CreateJob maps it to foreign_policy 'ignore' when the job carries no explicit policy (migration 007)
 }
 

@@ -141,6 +141,7 @@ type requirementsBody struct {
 	CPUs          int      `json:"cpus"`
 	Tags          []string `json:"tags"`
 	HostPin       string   `json:"host_pin"`
+	Runtime       string   `json:"runtime"`
 	AllowForeign  bool     `json:"allow_foreign"`
 	ForeignPolicy string   `json:"foreign_policy"`
 	FitMarginMB   *int64   `json:"fit_margin_mb"`
@@ -190,6 +191,7 @@ func (b submitBodyIn) toSubmitRequest() SubmitRequest {
 			CPUs:         b.Requirements.CPUs,
 			Tags:         b.Requirements.Tags,
 			HostPin:      b.Requirements.HostPin,
+			Runtime:      b.Requirements.Runtime,
 			AllowForeign: b.Requirements.AllowForeign,
 		},
 		HostPin:        b.HostPin,

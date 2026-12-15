@@ -430,12 +430,13 @@ type tool struct {
 var allTools = []tool{
 	{
 		name:        "job_submit",
-		description: "Create a job. Arguments mirror the POST /v1/jobs body (snake_case). Put resource needs inside the \"requirements\" object (gpus/vram_each_mb/mem_mb/cpus/tags/host_pin/allow_foreign); flat top-level copies of those keys are normalized into requirements but the broker logs it. A job with all-zero requirements on a non-cpu queue is rejected: state what you need (gpus/vram/mem/cpus) or submit to the cpu queue; pass cpu_only:true to deliberately submit an unconstrained job to a non-cpu queue.",
+		description: "Create a job. Arguments mirror the POST /v1/jobs body (snake_case). Put resource needs inside the \"requirements\" object (gpus/vram_each_mb/mem_mb/cpus/tags/host_pin/runtime/allow_foreign; runtime is '' = any or one of cuda|rocm|none, exact-match against the device GPU runtime); flat top-level copies of those keys are normalized into requirements but the broker logs it. A job with all-zero requirements on a non-cpu queue is rejected: state what you need (gpus/vram/mem/cpus/runtime) or submit to the cpu queue; pass cpu_only:true to deliberately submit an unconstrained job to a non-cpu queue.",
 		inputSchema: schema(map[string]map[string]any{
 			"idempotency_key":  str(),
 			"queue":            str(),
 			"requirements":     obj(),
 			"host_pin":         str(),
+			"runtime":          desc(enumStr("cuda", "rocm", "none"), "require a GPU device runtime (exact-match against the probe's device runtime); omit for any (brief M)"),
 			"command":          arr(),
 			"est_duration_s":   num(),
 			"deadline_s":       num(),

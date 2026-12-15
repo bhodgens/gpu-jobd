@@ -33,13 +33,17 @@ same broker API.
 and `mcp`):
 
 - `submit` - queue a job (`--queue --gpus --vram --mem --cpus --tags
-  --host-pin --est --deadline --stall-after --not-before --after
+  --host-pin --runtime --est --deadline --stall-after --not-before --after
   --may-preempt --priority --notify --foreign-policy
   --fit-margin --no-cleanup-orphans --cpu-only --lint-override`; defaults: policy `fit`,
   orphan cleanup on, notify = broker `JOBD_NOTIFY_URL`). Submits must
   state at least one requirement dimension (gpus/vram/mem/cpus/tags/
-  host-pin) on a non-cpu queue, or pass `--cpu-only`; flat requirement
+  host-pin/runtime) on a non-cpu queue, or pass `--cpu-only`; flat requirement
   keys sent outside `requirements` are normalized into it and logged.
+  `--runtime cuda|rocm|none` pins placement to devices whose probed GPU
+  runtime matches exactly (empty = any); a fleet with no runtime-capable
+  card answers `jobd why` = `runtime_mismatch` instead of silently
+  admitting the job onto a card that cannot run it.
   GPU submits are additionally pre-flight **linted** for model size: the
   broker scans the command (incl. quoted `bash -c` strings) for
   `-m/--model*/--lora*` weight paths, sums llama.cpp shard sizes on its
@@ -155,8 +159,10 @@ export JOBD_URL=http://broker-host:7677
 ./jobd hosts add gpu-box-1 user@gpu-box-1 --tags v100,linux
 ./jobd hosts add gpu-box-2 user@gpu-box-2 --tags r9700,linux
 
-# submit work
-./jobd submit --queue gpu --gpus 1 --vram 16g --est 45m -- bash -lc './train.sh'
+# submit work (the scheduler POSIX-quotes each argv element when
+# launching, so `bash -lc '<multi-word script>'` arrives intact — see
+# incident job 326)
+./jobd submit --queue gpu --gpus 1 --vram 16g --runtime cuda --est 45m -- bash -lc './train.sh'
 ./jobd list
 ./jobd status 1
 ./jobd why 1

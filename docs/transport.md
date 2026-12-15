@@ -45,6 +45,13 @@ find out).
 
     ssh host 'setsid nohup <command> >> <log> 2>&1 & echo $!'
 
+The scheduler joins the job's argv into `<command>` with POSIX quoting of
+every element (single quotes, `'` escaped as `'\''`), so the remote shell
+re-parses exactly the submitted vector. A bare space-join silently
+truncated `["bash","-lc","echo hello world"]` to `bash -lc echo ...`
+(incident job 326: multi-word scripts ran their first word only, exiting
+0).
+
 Record the remote PID. Detachment is required: a dropped broker connection
 must not kill the job. Log path is broker-chosen: `~/.gpu-jobd/logs/<jobid>.log`.
 

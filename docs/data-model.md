@@ -58,7 +58,7 @@ already netted out of `vram_free_mb` by the probe.
 | id | broker-assigned, monotonic |
 | idempotency_key | client-supplied; duplicate submits return the original job |
 | queue | resource selector (see selection below) |
-| requirements | gpus, vram_each_mb, mem_mb, cpus, tags, host pin (legacy `allow_foreign` still accepted on the wire; see foreign_policy) |
+| requirements | gpus, vram_each_mb, mem_mb, cpus, tags, host pin, runtime (`""` = any; `cuda`/`rocm`/`none` exact-match the device runtime; see selection below) (legacy `allow_foreign` still accepted on the wire; see foreign_policy) |
 | foreign_policy | `block`, `fit` (default), `ignore` (migration 007): how fresh foreign compute occupancy on a card gates admission. Default changed 2026-12-14: an unset policy resolves to `fit` in `store.CreateJob` (the DB column default stays `block` for rebuilt pre-007 rows; explicit values always honored). block: refuse (`foreign_work`). fit: admit when live `vram_free_mb - fit_margin_mb >= vram_each_mb` and the probe is fresh (stale/unknown still refuses `probe_stale`; insufficient headroom refuses `foreign_fit`); leases and `max_concurrent` still bind. ignore: skip the foreign check (what legacy `allow_foreign=true` maps to). Legacy mapping at CREATE time: `allow_foreign=true` => `ignore` when the request has no `foreign_policy` (takes precedence over the fit default); an explicit policy wins when both are provided |
 | fit_margin_mb | safety margin (MB, default 2048) subtracted from live free VRAM by policy `fit` |
 | command | argv or shell string to run via transport |
@@ -172,6 +172,13 @@ read the same route.
 A job declares requirements, not hosts: `gpus: 2, vram_each: 16GB,
 tags: [v100-or-better]`. The broker matches against probed device
 inventory. `host_pin` restricts to one host when the caller insists.
+`requirements.runtime` restricts placement by GPU runtime: `""` (unset)
+accepts any card; `cuda`, `rocm`, or `none` must match the device's
+probe-reported runtime exactly, so a cuda job is never admitted onto a
+rocm card (a fleet whose only VRAM-viable cards run another runtime
+refuses with the stable why reason `runtime_mismatch`, device runtime
+named in the detail; like foreign holds, a runtime mismatch never
+becomes a backfill capacity blocker).
 
 ## ETA
 

@@ -158,6 +158,7 @@ func (v JobView) MarshalJSON() ([]byte, error) {
 		CPUs         int      `json:"cpus"`
 		Tags         []string `json:"tags"`
 		HostPin      string   `json:"host_pin"`
+		Runtime      string   `json:"runtime"`
 		AllowForeign bool     `json:"allow_foreign"`
 	}
 	m["requirements"] = reqShape{
@@ -167,6 +168,7 @@ func (v JobView) MarshalJSON() ([]byte, error) {
 		CPUs:         v.Req.CPUs,
 		Tags:         v.Req.Tags,
 		HostPin:      v.Req.HostPin,
+		Runtime:      v.Req.Runtime,
 		AllowForeign: v.Req.AllowForeign,
 	}
 	setInt := func(key string, p *int64) {
@@ -251,6 +253,15 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 	}
 	if req.FitMarginMB != nil && *req.FitMarginMB < 0 {
 		return JobView{}, false, fmt.Errorf("fit_margin_mb must be >= 0")
+	}
+	// requirements.runtime (brief M): GPU runtime placement constraint.
+	// '' = any host runtime; otherwise exact-match against the device's
+	// probe runtime. Validate the enum before anything is written (bad
+	// value -> error, 400 at the HTTP layer).
+	switch req.Requirements.Runtime {
+	case "", "cuda", "rocm", "none":
+	default:
+		return JobView{}, false, fmt.Errorf("requirements.runtime must be one of cuda|rocm|none (empty = any), got %q", req.Requirements.Runtime)
 	}
 	// cleanup_orphans defaults TRUE (brief R): an absent field (nil) opts
 	// in; only an explicit false disables the post-exit sweep.

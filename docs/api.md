@@ -14,6 +14,7 @@ Create a job.
       "idempotency_key": "bench-gptq-nightly-2026-12-10",
       "queue": "gpu",
       "requirements": {"gpus": 1, "vram_each_mb": 16000, "tags": ["v100-or-better"],
+                       "runtime": "cuda",
                        "allow_foreign": false},
       "host_pin": null,
       "command": ["bash", "-lc", "~/bench/run.sh"],
@@ -94,7 +95,7 @@ decoded to zero requirements and admitted unleased):
 
 - **Flat keys are lifted.** Requirement keys sent at the top level
   (`gpus`, `vram_each_mb`, `mem_mb`, `cpus`, `tags`, `host_pin`,
-  `allow_foreign`) with **no** `requirements` object are lifted into one
+  `runtime`, `allow_foreign`) with **no** `requirements` object are lifted into one
   and the submit is accepted — but the job records a
   `store_decision {action: "normalized", reason: "flat_requirements"}`
   event so the broker log always shows the lift. A flat key *alongside* a
@@ -102,11 +103,18 @@ decoded to zero requirements and admitted unleased):
   explicitly wrong-typed value (e.g. `"gpus": "one"`, nested or flat) is
   a 400, never a silent zero.
 - **All-zero requirements on a non-cpu queue are rejected 400:**
-  `requirements are all zero; state what you need (gpus/vram/mem/cpus) or
+  `requirements are all zero; state what you need (gpus/vram/mem/cpus/runtime) or
   submit to the cpu queue`. Zero in every dimension means `gpus == 0 &&
-  vram_each_mb == 0 && mem_mb == 0 && cpus == 0` with empty `tags` and
-  empty `host_pin` (`allow_foreign` is not a dimension). The `cpu` queue
+  vram_each_mb == 0 && mem_mb == 0 && cpus == 0` with empty `tags`,
+  empty `host_pin` and empty `runtime` (`allow_foreign` is not a dimension). The `cpu` queue
   with zero requirements stays legal.
+- **`requirements.runtime`** (brief M) is an optional GPU-runtime placement
+  constraint: `""` (default) accepts any card; `cuda`, `rocm`, or `none`
+  must exactly match the device's probe-reported runtime. An unknown value
+  is a 400 (`requirements.runtime must be one of cuda|rocm|none (empty = any)`).
+  The scheduler refuses to place a runtime-constrained job on cards that
+  cannot run it (`why: runtime_mismatch`), and such a refusal never blocks
+  backfill of jobs the fleet can actually run.
 - **`cpu_only` (body field, default false)** is the deliberate bypass:
   it permits an all-zero submit on a non-cpu queue. It is validation-only
   — never stored, never echoed in the job view. CLI: `--cpu-only`.
@@ -138,7 +146,7 @@ staleness threshold, or marked `stale` after a failed probe) gets reason
 stale occupancy data refuses fail-safe rather than silently inheriting a
 `foreign_work` block forever.
 
-CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy block --fit-margin 2g --notify https://... --no-cleanup-orphans -- bash -lc '...'` (or `--cpu-only` to deliberately submit an unconstrained job to a non-cpu queue, `--lint-override` to accept a CRITICAL model-size lint)
+CLI: `jobd submit --gpus 1 --vram 16g --runtime cuda --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy block --fit-margin 2g --notify https://... --no-cleanup-orphans -- bash -lc '...'` (or `--cpu-only` to deliberately submit an unconstrained job to a non-cpu queue, `--lint-override` to accept a CRITICAL model-size lint)
 MCP: `job_submit` (args `cleanup_orphans` (default true), `foreign_policy` (default fit), `fit_margin_mb`, `notify_url` (fleet default + `none`), `cpu_only` (zero-req bypass, validation-only), `lint_override` (model-size lint bypass, validation-only))
 
 ### status / list
@@ -219,12 +227,17 @@ Why a job has not started.
     {"reason": "foreign_work", "detail": "needs 1 gpu(s) with 16000MB free each: only candidate gpu-box-1:gpu0 (16800MB free) is occupied by foreign compute work (foreign pids: pid 31337 vllm 33000MB)"}
 
 Stable reasons: `no_fit`, `fenced`, `not_before`, `depends_on`,
-`blocked_by_lease`, `foreign_work`, `probe_stale`, `foreign_fit`.
+`blocked_by_lease`, `foreign_work`, `probe_stale`, `foreign_fit`,
+`runtime_mismatch`.
 `foreign_fit` (migration 007) is a policy=`fit` refusal: the live free
 minus the job's margin was insufficient, e.g.
 `needs 1 gpu(s) with 26000MB free each: candidate h1:gpu0: needs 26000MB + margin 4096MB, live free 30000MB (foreign pids: pid 777 vllm 2000MB)`.
-Like `foreign_work`/`probe_stale`, a `foreign_fit` refusal never becomes a
-backfill capacity blocker.
+`runtime_mismatch` (brief M) means every VRAM-viable card runs a GPU
+runtime excluded by `requirements.runtime`, e.g.
+`needs 1 gpu(s): candidate h1:gpu0 runs runtime "cuda", job requires requirements.runtime "rocm"`
+— a permanent hardware exclusion, not contention.
+Like `foreign_work`/`probe_stale`, neither a `foreign_fit` nor a
+`runtime_mismatch` refusal ever becomes a backfill capacity blocker.
 
 CLI: `jobd why <id>`
 MCP: `job_why_not_scheduled`

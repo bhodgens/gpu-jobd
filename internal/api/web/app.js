@@ -739,6 +739,16 @@ function openSubmitModal() {
   const cpus = f("cpus", "cpus", "number");
   const tags = f("tags", "tags (csv)");
   const hostpin = f("host_pin", "host_pin");
+  // requirements.runtime (brief M): '' = any GPU runtime; otherwise the
+  // scheduler only places the job on devices whose probe runtime matches.
+  const runtime = h("select", { cls: "fld" }, [
+    h("option", { attrs: { value: "" }, text: "any — no GPU runtime constraint" }),
+    h("option", { attrs: { value: "cuda" }, text: "cuda — only NVIDIA/cuda cards" }),
+    h("option", { attrs: { value: "rocm" }, text: "rocm — only AMD/rocm cards" }),
+    h("option", { attrs: { value: "none" }, text: "none — only devices reported with runtime none" }),
+  ]);
+  runtime.value = "";
+  const runtimeWrap = h("label", { cls: "frow" }, [h("span", { cls: "flab", text: "runtime" }), runtime]);
   const est = f("est", "est (45m/2h/3600s)");
   const deadline = f("deadline", "deadline (dur)");
   const stall = f("stall", "stall-after (dur)");
@@ -798,7 +808,7 @@ function openSubmitModal() {
     h("h3", { text: "Submit job" }),
     h("div", { cls: "fgrid" }, [
       queue.wrap, submitter.wrap, cmdWrap,
-      gpus.wrap, vram.wrap, mem.wrap, cpus.wrap, tags.wrap, hostpin.wrap,
+      gpus.wrap, vram.wrap, mem.wrap, cpus.wrap, tags.wrap, hostpin.wrap, runtimeWrap,
       est.wrap, deadline.wrap, stall.wrap, notBefore.wrap, depends.wrap, prioWrap,
       preTags.wrap, notify.wrap, policyWrap, fitMargin.wrap, chkWrap,
     ]),
@@ -821,6 +831,7 @@ function openSubmitModal() {
         cpus: parseInt(cpus.input.value || "0", 10) || 0,
         tags: csv(tags.input.value),
         host_pin: hostpin.input.value.trim(),
+        runtime: runtime.value,
         foreign_policy: policy.value,
         fit_margin_mb: parseInt(fitMargin.input.value || "0", 10) || 0,
       },

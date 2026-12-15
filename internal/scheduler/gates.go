@@ -137,6 +137,13 @@ func (s *Scheduler) fitRefusalDetail(f *fleet, j *store.Job, out fitOutcome, rea
 		return fmt.Sprintf("%s: candidate %s: needs %dMB + margin %dMB, live free %dMB (foreign pids: %s)",
 			req, out.foreignFitExt, j.Req.VRAMEachMB, jobFitMargin(j),
 			out.foreignFitFree, sum)
+	case reason == "runtime_mismatch":
+		// Brief M: every VRAM-viable candidate runs a GPU runtime the
+		// job's requirements.runtime excludes — name the candidate and
+		// its actual runtime so the operator sees WHY no_fit would be
+		// misleading.
+		return fmt.Sprintf("%s: candidate %s runs runtime %q, job requires requirements.runtime %q",
+			req, out.runtimeMismatchExt, out.runtimeMismatchRun, j.Req.Runtime)
 	case viable < need:
 		return fmt.Sprintf("%s: only %d fitting gpu slot(s) found (best %s has %dMB free)",
 			req, viable, bestExt, bestFree)
@@ -294,6 +301,12 @@ func (s *Scheduler) viableCandidate(f *fleet, j *store.Job, extID string) bool {
 			if d.ExtID != extID || f.fenced[d.ExtID] {
 				continue
 			}
+			// A card whose runtime cannot run the job is not a
+			// plausible landing spot either (brief M): revoking the
+			// lease over it would not make the job schedulable.
+			if !runtimeMatch(d, j) {
+				continue
+			}
 			// A foreign-occupied device is not a plausible landing spot
 			// either (unless the job's policy admits it): revoking the
 			// lease over it would not make the job schedulable.
@@ -409,8 +422,8 @@ func (s *Scheduler) Estimate(jobID int64) (Estimate, error) {
 // WhyNotScheduled returns the last recorded refusal reason for jobID: one
 // of the stable documented strings ("no_fit", "fenced", "not_before",
 // "depends_on", "blocked_by_lease", "foreign_work", "probe_stale",
-// "foreign_fit"), or "" when the job has no recorded refusal (admitted
-// since, or never evaluated).
+// "foreign_fit", "runtime_mismatch"), or "" when the job has no recorded
+// refusal (admitted since, or never evaluated).
 func (s *Scheduler) WhyNotScheduled(jobID int64) (string, error) {
 	return s.why[jobID], nil
 }

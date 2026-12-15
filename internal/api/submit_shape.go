@@ -29,12 +29,12 @@ import (
 // ZeroRequirementsMessage (api 400, CLI pre-check and MCP guidance)
 // shares one sentence across the three surfaces.
 var flatRequirementKeys = []string{
-	"gpus", "vram_each_mb", "mem_mb", "cpus", "tags", "host_pin", "allow_foreign",
+	"gpus", "vram_each_mb", "mem_mb", "cpus", "tags", "host_pin", "runtime", "allow_foreign",
 }
 
 // ZeroRequirementsMessage is the shared guidance text (api 400, CLI
 // pre-check, MCP pass-through) for an all-zero requirements submit.
-const ZeroRequirementsMessage = "requirements are all zero; state what you need (gpus/vram/mem/cpus) or submit to the cpu queue"
+const ZeroRequirementsMessage = "requirements are all zero; state what you need (gpus/vram/mem/cpus/runtime) or submit to the cpu queue"
 
 // flatKeyPresent reports whether raw holds any of the flat requirement
 // keys.
@@ -92,10 +92,10 @@ func submitShape(raw map[string]any) (normalized bool, errMsg string) {
 }
 
 // requirementsZero reports whether r constrains nothing: every numeric
-// dimension is 0 and the tag list and host pin are empty. allow_foreign
-// is deliberately NOT a dimension — opting into foreign occupancy does
-// not state what resources the job needs.
+// dimension is 0 and the tag list, host pin and runtime are empty.
+// allow_foreign is deliberately NOT a dimension — opting into foreign
+// occupancy does not state what resources the job needs.
 func requirementsZero(r store.Requirements) bool {
 	return r.GPUs == 0 && r.VRAMEachMB == 0 && r.MemMB == 0 && r.CPUs == 0 &&
-		len(r.Tags) == 0 && r.HostPin == ""
+		len(r.Tags) == 0 && r.HostPin == "" && r.Runtime == ""
 }

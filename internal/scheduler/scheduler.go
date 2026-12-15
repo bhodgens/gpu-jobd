@@ -78,7 +78,8 @@ type Scheduler struct {
 
 	// why records the last admission-refusal reason per job from the
 	// stable set ("no_fit", "fenced", "not_before", "depends_on",
-	// "blocked_by_lease", "foreign_work", "probe_stale", "foreign_fit");
+	// "blocked_by_lease", "foreign_work", "probe_stale", "foreign_fit",
+	// "runtime_mismatch");
 	// whyDetail the concrete store-derived detail (02-gates-eta owns that
 	// surface).
 	why       map[int64]string
@@ -429,12 +430,24 @@ func (f *fleet) fitAccepts(d store.Device, j *store.Job) bool {
 	return f.probeFresh(d) && fitFreeOK(d, j)
 }
 
+// runtimeMatch reports whether device d satisfies the job's runtime
+// requirement (brief M): ” matches any device; otherwise the device's
+// probe-reported Runtime (cuda|rocm|none) must equal the requested value
+// exactly, so a cuda job is never placed on a rocm card.
+func runtimeMatch(d store.Device, j *store.Job) bool {
+	return j.Req.Runtime == "" || d.Runtime == j.Req.Runtime
+}
+
 // placeable reports whether device d can take another job right now for
-// job j: not fenced, not leased, below max_concurrent, and allowed by the
-// job's foreign_policy (block: fresh foreign occupancy refuses; fit: the
-// card may host despite foreign occupancy with a fresh probe and enough
-// live free minus the margin; ignore: no foreign check at all).
+// job j: not fenced, not leased, below max_concurrent, matching the job's
+// runtime requirement, and allowed by the job's foreign_policy (block:
+// fresh foreign occupancy refuses; fit: the card may host despite foreign
+// occupancy with a fresh probe and enough live free minus the margin;
+// ignore: no foreign check at all).
 func (f *fleet) placeable(d store.Device, j *store.Job) bool {
+	if !runtimeMatch(d, j) {
+		return false
+	}
 	if f.fenced[d.ExtID] {
 		return false
 	}
@@ -499,6 +512,12 @@ type fitOutcome struct {
 	foreignFitExt  string
 	foreignFitSum  string
 	foreignFitFree int64
+	// runtimeMismatchExt/runtimeMismatchRuntime describe the first
+	// VRAM-viable device rejected because its probe runtime differs from
+	// the job's requirements.runtime (brief M runtime_mismatch detail).
+	sawRuntimeMismatch bool
+	runtimeMismatchExt string
+	runtimeMismatchRun string
 }
 
 // fit searches the fleet for gpus free devices satisfying the job. A nil
@@ -533,6 +552,19 @@ func (f *fleet) fit(j *store.Job) fitOutcome {
 		for _, d := range f.byHost[h.ID] {
 			vramOK := d.VRAMFreeMB == nil || *d.VRAMFreeMB >= j.Req.VRAMEachMB
 			if !vramOK {
+				continue
+			}
+			// Runtime gate (brief M): a VRAM-viable card whose probe
+			// runtime differs from requirements.runtime can never run
+			// this job — classify and skip before the other reasons so
+			// a rocm card never shows up as a fenced/foreign cuda
+			// candidate.
+			if !runtimeMatch(d, j) {
+				out.sawRuntimeMismatch = true
+				if out.runtimeMismatchExt == "" {
+					out.runtimeMismatchExt = d.ExtID
+					out.runtimeMismatchRun = d.Runtime
+				}
 				continue
 			}
 			// Viable by VRAM: classify why it is not placeable.
@@ -703,6 +735,13 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 					reason = "foreign_fit"
 				case out.sawLeased:
 					reason = "blocked_by_lease"
+				case out.sawRuntimeMismatch:
+					// Every VRAM-viable card runs a different GPU
+					// runtime than the job requires (brief M). Last
+					// in the precedence: a transient hold (fence,
+					// lease, foreign work) on a runtime-capable card
+					// is the more actionable answer when both exist.
+					reason = "runtime_mismatch"
 				}
 				detail := s.fitRefusalDetail(f, j, out, reason)
 				if reason == "blocked_by_lease" && len(j.MayPreemptTags) > 0 {
@@ -716,10 +755,13 @@ func (s *Scheduler) AdmitOnce(ctx context.Context, now int64) ([]int64, error) {
 				// occupancy verdict (issue #94: probe_stale behaves like
 				// foreign_work, never a capacity blocker). A foreign_fit
 				// refusal is foreign occupancy too — the card capacity
-				// itself is what a no_fit would report (contract).
+				// itself is what a no_fit would report (contract). A
+				// runtime_mismatch (brief M) is a permanent hardware
+				// exclusion with no projected resolution time either —
+				// it must never become a capacity blocker.
 				if blockerRemaining == nil && reason != "fenced" &&
 					reason != "foreign_work" && reason != "probe_stale" &&
-					reason != "foreign_fit" {
+					reason != "foreign_fit" && reason != "runtime_mismatch" {
 					rem := s.estSeconds(j)
 					blockerRemaining = &rem
 				}
@@ -864,7 +906,11 @@ func (s *Scheduler) PollOnce(ctx context.Context, now int64) error {
 		if !ok {
 			return fmt.Errorf("scheduler: launch job %d: host %d unknown", j.ID, *j.HostID)
 		}
-		cmd := strings.Join(j.Command, " ")
+		// POSIX-quote every argv element before joining (incident job
+		// 326): a plain strings.Join truncated `bash -lc '<multi-word
+		// script>'` to `bash -lc echo ...` on the remote re-parse.
+		// See shellquote.go.
+		cmd := shellJoin(j.Command)
 		pid, err := s.tp.Launch(ctx, ref, cmd, j.LogPath)
 		if err != nil {
 			return fmt.Errorf("scheduler: launch job %d on %s: %w", j.ID, ref.Name, err)
