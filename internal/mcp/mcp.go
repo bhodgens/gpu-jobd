@@ -450,6 +450,7 @@ var allTools = []tool{
 			"foreign_policy":   desc(enumStr("block", "fit", "ignore"), "foreign occupancy policy. Default 'fit' when unset; 'block' refuses foreign-occupied cards; 'ignore' skips the check"),
 			"fit_margin_mb":    num(),
 			"cpu_only":         desc(bool_(), "deliberately permit an all-zero requirements submit on a non-cpu queue (validation-only, not stored on the job); the cpu queue does not need it"),
+			"lint_override":    desc(bool_(), "accept the submit despite a CRITICAL model-size lint (the broker scans the command for -m/--model/--lora weight paths and rejects when the summed file size exceeds requirements.vram_each_mb; validation-only, not stored on the job)"),
 			"actor":            str(),
 		}, "queue", "command"),
 		handle: func(ctx context.Context, s *mcpServer, args map[string]any) (json.RawMessage, error) {

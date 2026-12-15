@@ -166,7 +166,8 @@ type submitBodyIn struct {
 	CleanupOrphans *bool            `json:"cleanup_orphans"` // absent -> nil -> SubmitJob default true (brief R)
 	ForeignPolicy  string           `json:"foreign_policy"`
 	FitMarginMB    *int64           `json:"fit_margin_mb"`
-	CPUOnly        bool             `json:"cpu_only"` // brief S: validation-only bypass of the zero-req rejection (not persisted)
+	CPUOnly        bool             `json:"cpu_only"`      // brief S: validation-only bypass of the zero-req rejection (not persisted)
+	LintOverride   bool             `json:"lint_override"` // brief L: validation-only bypass of a CRITICAL model-size lint finding (not persisted)
 }
 
 // toSubmitRequest maps the decoded body to the pinned SubmitRequest.
@@ -206,6 +207,7 @@ func (b submitBodyIn) toSubmitRequest() SubmitRequest {
 		ForeignPolicy:  policy,
 		FitMarginMB:    margin,
 		CPUOnly:        b.CPUOnly,
+		LintOverride:   b.LintOverride,
 	}
 }
 

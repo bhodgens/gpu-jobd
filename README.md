@@ -35,11 +35,17 @@ and `mcp`):
 - `submit` - queue a job (`--queue --gpus --vram --mem --cpus --tags
   --host-pin --est --deadline --stall-after --not-before --after
   --may-preempt --priority --notify --foreign-policy
-  --fit-margin --no-cleanup-orphans --cpu-only`; defaults: policy `fit`,
+  --fit-margin --no-cleanup-orphans --cpu-only --lint-override`; defaults: policy `fit`,
   orphan cleanup on, notify = broker `JOBD_NOTIFY_URL`). Submits must
   state at least one requirement dimension (gpus/vram/mem/cpus/tags/
   host-pin) on a non-cpu queue, or pass `--cpu-only`; flat requirement
   keys sent outside `requirements` are normalized into it and logged.
+  GPU submits are additionally pre-flight **linted** for model size: the
+  broker scans the command (incl. quoted `bash -c` strings) for
+  `-m/--model*/--lora*` weight paths, sums llama.cpp shard sizes on its
+  local filesystem, and rejects 400 when a model exceeds the declared
+  `--vram` (`--lint-override` accepts anyway; unseen paths like borg
+  models only log a WARN event, never block).
 - `status <id>` / `list` - job state, queue view
 - `estimate <id>` - queue position + projected start
 - `cancel <id>` / `move <id> --position N` / `beat <id>` / `logs <id>` /

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"gpu-jobd/internal/lint"
 	"gpu-jobd/internal/scheduler"
 	"gpu-jobd/internal/store"
 )
@@ -104,6 +105,10 @@ type SubmitRequest struct {
 	// all-zero requirements submit on a non-cpu queue. It is NOT
 	// persisted and NOT part of the wire Job shape.
 	CPUOnly bool `json:"cpu_only,omitempty"`
+	// LintOverride (brief L) is a validation-only bypass: it accepts a
+	// submit despite a CRITICAL model-size lint finding. Like CPUOnly it
+	// is NOT persisted and NOT part of the wire Job shape.
+	LintOverride bool `json:"lint_override,omitempty"`
 	// NormalizedFlat (brief S) is set by the HTTP decoder when flat
 	// top-level requirement keys were lifted into requirements; SubmitJob
 	// then records a store_decision {action:'normalized',
@@ -264,6 +269,18 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 	if !req.CPUOnly && !isCPUQueue(req.Queue) && requirementsZero(req.Requirements) {
 		return JobView{}, false, fmt.Errorf("%s", ZeroRequirementsMessage)
 	}
+	// Pre-flight model-size lint (brief L): scan the command for model
+	// paths and compare their local sizes against the declared
+	// vram_each_mb. CRITICAL (model bigger than declared vram) rejects
+	// with a 400 unless lint_override is set; WARN (path not visible to
+	// the broker, e.g. a borg-pinned model) never blocks — the findings
+	// ride on the created job as a store_decision {action:'lint'} event.
+	// Lint failures internal to Check degrade to a skipped lint: pre-flight
+	// validation must never break submission.
+	findings, _ := lint.Check(req.Command, req.Requirements)
+	if findings.HasCritical() && !req.LintOverride {
+		return JobView{}, false, fmt.Errorf("submit lint: %s", strings.Join(findings.Messages(lint.LevelCritical), "; "))
+	}
 	now := time.Now().UTC().Unix()
 	job := store.Job{
 		IdempotencyKey: req.IdempotencyKey,
@@ -314,6 +331,16 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 				Ts: now, Actor: req.Submitter, Type: "store_decision",
 				EntityType: "job", EntityID: id,
 				Detail: map[string]any{"action": "normalized", "reason": "flat_requirements"},
+			})
+		}
+		// Lint findings (brief L): a job accepted despite findings (WARN
+		// path, or CRITICAL bypassed via lint_override) carries them in
+		// the audit log so the size mismatch is never invisible.
+		if findings.HasFindings() {
+			_ = s.St.AddEvent(store.Event{
+				Ts: now, Actor: req.Submitter, Type: "store_decision",
+				EntityType: "job", EntityID: id,
+				Detail: map[string]any{"action": "lint", "findings": findings.Items},
 			})
 		}
 	}

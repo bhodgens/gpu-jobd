@@ -113,6 +113,24 @@ decoded to zero requirements and admitted unleased):
   MCP: `job_submit {cpu_only: true}` (the tool description teaches the
   rule; the schema stays permissive since CLI/HTTP share the endpoint).
   The CLI pre-checks the same rule client-side (exit 1, same sentence).
+- **Pre-flight model-size lint:** every GPU submit (`gpus > 0` or
+  `vram_each_mb > 0`) runs a cheap, local-filesystem-only scan of the
+  command string for model paths (`-m`, `--model*`, `--lora*` flags,
+  including paths quoted inside `bash -c` strings; `.gguf`/
+  `.safetensors`/`.pt` or path-looking values; llama.cpp multi-shard
+  `-00001-of-000NN` groups are summed across sibling shards). Summed
+  size in MiB > declared `vram_each_mb` => **400 rejection** quoting the
+  finding (`model X (NMB) does not fit declared vram requirement (MB) -
+  admission will pass but the load will OOM; raise --vram to >= N+2048MB`).
+  A path the broker cannot see (e.g. a borg-pinned model) is a WARN only —
+  the job is still created and the findings ride on it as a
+  `store_decision {action: 'lint', findings: [...]}` event; the lint never
+  false-blocks and never touches ssh/network. Device capacity is NOT
+  consulted here — that stays the scheduler's job.
+- **`lint_override` (body field, default false)** is the deliberate
+  bypass of a CRITICAL lint finding: validation-only — never stored,
+  never echoed in the job view (the lint event is still recorded).
+  CLI: `--lint-override`. MCP: `job_submit {lint_override: true}`.
 
 Note: a job blocked by a card whose probe data is stale (older than the
 staleness threshold, or marked `stale` after a failed probe) gets reason
@@ -120,8 +138,8 @@ staleness threshold, or marked `stale` after a failed probe) gets reason
 stale occupancy data refuses fail-safe rather than silently inheriting a
 `foreign_work` block forever.
 
-CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy block --fit-margin 2g --notify https://... --no-cleanup-orphans -- bash -lc '...'` (or `--cpu-only` to deliberately submit an unconstrained job to a non-cpu queue)
-MCP: `job_submit` (args `cleanup_orphans` (default true), `foreign_policy` (default fit), `fit_margin_mb`, `notify_url` (fleet default + `none`), `cpu_only` (zero-req bypass, validation-only))
+CLI: `jobd submit --gpus 1 --vram 16g --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy block --fit-margin 2g --notify https://... --no-cleanup-orphans -- bash -lc '...'` (or `--cpu-only` to deliberately submit an unconstrained job to a non-cpu queue, `--lint-override` to accept a CRITICAL model-size lint)
+MCP: `job_submit` (args `cleanup_orphans` (default true), `foreign_policy` (default fit), `fit_margin_mb`, `notify_url` (fleet default + `none`), `cpu_only` (zero-req bypass, validation-only), `lint_override` (model-size lint bypass, validation-only))
 
 ### status / list
     GET /v1/jobs/{id}         # full record incl. events

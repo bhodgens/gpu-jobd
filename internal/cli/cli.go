@@ -152,7 +152,15 @@ func call(method, path string, body []byte, asJSON bool) ([]byte, int) {
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		msg := strings.TrimSpace(string(b))
-		if msg == "" {
+		// Surface the api {"error": ...} text verbatim (brief L: the CLI
+		// must print the lint CRITICAL message exactly); fall back to the
+		// raw body/status when the payload is not that shape.
+		var e struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(b, &e); err == nil && e.Error != "" {
+			msg = e.Error
+		} else if msg == "" {
 			msg = resp.Status
 		}
 		fmt.Fprintf(os.Stdout, "jobd: %s: %s\n", path, msg)
@@ -173,6 +181,19 @@ func call(method, path string, body []byte, asJSON bool) ([]byte, int) {
 // arguments (stdlib flag stops at the first positional). Returns the
 // positional arguments.
 func parseArgs(fs *flag.FlagSet, argv []string) ([]string, error) {
+	// A literal "--" ends flag parsing: everything after it is positional
+	// verbatim (brief L: `jobd submit ... -- llama-bench -m big.gguf` must
+	// not re-feed the command's own flags into the flag set). Splitting
+	// up front beats the stdlib terminator, which leaves the tail for the
+	// loop below to mis-parse.
+	for i, a := range argv {
+		if a == "--" {
+			if err := fs.Parse(argv[:i]); err != nil {
+				return nil, err
+			}
+			return append(fs.Args(), argv[i+1:]...), nil
+		}
+	}
 	rest := argv
 	var pos []string
 	for {
@@ -378,6 +399,7 @@ func cmdSubmit(argv []string) int {
 	cleanupOrphans := fs.Bool("cleanup-orphans", false, "legacy no-op: orphan cleanup is now ON by default (broker TERM then KILL (after grace) the job's process group after exit); kept for compatibility, use --no-cleanup-orphans to disable")
 	noCleanupOrphans := fs.Bool("no-cleanup-orphans", false, "disable the default post-exit process-group cleanup for this job")
 	cpuOnly := fs.Bool("cpu-only", false, "deliberately submit an unconstrained job (zero requirements) to a non-cpu queue; validation-only bypass, not stored on the job")
+	lintOverride := fs.Bool("lint-override", false, "accept the submit despite a CRITICAL model-size lint finding (model file larger than --vram); validation-only, not stored on the job")
 	cmd, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse
@@ -510,6 +532,9 @@ func cmdSubmit(argv []string) int {
 	}
 	if *cpuOnly {
 		body["cpu_only"] = true // brief S: validation-only bypass, not persisted
+	}
+	if *lintOverride {
+		body["lint_override"] = true // brief L: validation-only bypass, not persisted
 	}
 	b, err := json.Marshal(body)
 	if err != nil {
