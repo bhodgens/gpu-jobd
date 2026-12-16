@@ -28,17 +28,27 @@ units; jobs never address raw hosts.
 
 | field | notes |
 |---|---|
-| id | `host:gpu0`, `host:cpu` |
+| id | `host:gpu0`, `host:cpu` — **probe-order, NOT stable across hardware changes** (the socrates renumbering: the 3090 became `socrates:0` after a swap). Remains the identity for leases/fences/job device_ids, but jobs target by capability (model/arch), never by ordinal position — see the selection model below |
 | kind | gpu, cpu_pool |
 | model | e.g. `V100`, `RTX 3060`, `R9700 (gfx1201)` |
 | runtime | cuda, rocm, metal, none |
 | vram_total_mb / vram_free_mb | gpu only, from probe |
 | cpu_cores, mem_total_mb | cpu pool |
-| tags | free-form placement labels |
+| tags | operator labels PLUS probe-owned auto-tags (below) |
 | foreign_occupied | true when a probe saw compute processes jobd did not launch |
 | foreign_pid_summary | compact list of those pids (name + MB), shown by `why` |
 | last_probe_at | unix s UTC of the last successful probe; null if never probed |
 | state | ok, unknown, error, stale (stale = the host's last probe failed; occupancy data suspect) |
+
+Device auto-tags (brief O): at every register/probe the scheduler writes
+`arch:<x>` (the compute architecture — the rocm probe's `GFX Version`
+when reported, else derived from the model table), `runtime:<rt>`, and
+`model:<slug>` into the device tags column. These are probe-owned: a
+re-probe replaces any existing `arch:`/`runtime:`/`model:` tags and
+never touches the operator's free-form labels (`device config --tags`
+keeps working; a removed auto-tag simply reappears on the next probe).
+`requirements.arch` matches the `arch:<x>` capability, surfaced in the
+`jobd devices` CAP column.
 
 Freshness rules: a `foreign_occupied` verdict is only trusted while the
 device's probe data is fresh (age <= the scheduler's `StaleProbeS`
@@ -58,7 +68,7 @@ already netted out of `vram_free_mb` by the probe.
 | id | broker-assigned, monotonic |
 | idempotency_key | client-supplied; duplicate submits return the original job |
 | queue | resource selector (see selection below) |
-| requirements | gpus, vram_each_mb, mem_mb, cpus, tags, host pin, runtime (`""` = any; `cuda`/`rocm`/`none` exact-match the device runtime; see selection below) (legacy `allow_foreign` still accepted on the wire; see foreign_policy) |
+| requirements | gpus, vram_each_mb, mem_mb, cpus, tags, host pin, runtime (`""` = any; `cuda`/`rocm`/`none` exact-match the device runtime; see selection below), model (`""` = any; case-insensitive device-model substring, e.g. `3090`, alias-mapped `v100`⇄`pg500`), arch (`""` = any; compute architecture, e.g. `sm_86`/`sm_70`/`gfx1201`, matched against the derived `arch:` auto-tag; unknown-model devices never match) (brief O capability targeting; legacy `allow_foreign` still accepted on the wire; see foreign_policy) |
 | foreign_policy | `block`, `fit` (default), `ignore` (migration 007): how fresh foreign compute occupancy on a card gates admission. Default changed 2026-12-14: an unset policy resolves to `fit` in `store.CreateJob` (the DB column default stays `block` for rebuilt pre-007 rows; explicit values always honored). block: refuse (`foreign_work`). fit: admit when live `vram_free_mb - fit_margin_mb >= vram_each_mb` and the probe is fresh (stale/unknown still refuses `probe_stale`; insufficient headroom refuses `foreign_fit`); leases and `max_concurrent` still bind. ignore: skip the foreign check (what legacy `allow_foreign=true` maps to). Legacy mapping at CREATE time: `allow_foreign=true` => `ignore` when the request has no `foreign_policy` (takes precedence over the fit default); an explicit policy wins when both are provided |
 | fit_margin_mb | safety margin (MB, default 2048) subtracted from live free VRAM by policy `fit` |
 | command | argv or shell string to run via transport |
@@ -168,7 +178,10 @@ read the same route.
   start yet does not block backfill jobs that fit and finish in time.
 - Static unsatisfiability (brief N): before fitting, each queued job is
   tested against the occupancy-free placement filter over the whole device
-  registry (gpu kind, `requirements.runtime` vs device runtime, every
+  registry (gpu kind, `requirements.runtime` vs device runtime,
+  `requirements.model`/`requirements.arch` vs the device model and derived
+  architecture (brief O — an arch no card in the registry could ever match
+  names `arch=...` as the offender and flows around like a tag), every
   required tag present in a device/host label, `vram_each_mb` <= some card
   total). If no device could EVER match — the incident shape was
   `tags: ["cuda"]`, since tags are operator labels and probes never set
@@ -186,15 +199,39 @@ read the same route.
 ## Selection model
 
 A job declares requirements, not hosts: `gpus: 2, vram_each: 16GB,
-tags: [v100-or-better]`. The broker matches against probed device
+model: v100`. The broker matches against probed device
 inventory. `host_pin` restricts to one host when the caller insists.
-`requirements.runtime` restricts placement by GPU runtime: `""` (unset)
+**Target GPUs by capability, never by ordinal device position** (brief
+O): device keys are probe-order and renumbered when hardware changes
+(the socrates incident: the 3090 moved to `socrates:0`, the V100 to
+`:1`, silently re-pointing every index pin). The supported dimensions:
+
+- `requirements.runtime` restricts placement by GPU runtime: `""` (unset)
 accepts any card; `cuda`, `rocm`, or `none` must match the device's
 probe-reported runtime exactly, so a cuda job is never admitted onto a
 rocm card (a fleet whose only VRAM-viable cards run another runtime
 refuses with the stable why reason `runtime_mismatch`, device runtime
 named in the detail; like foreign holds, a runtime mismatch never
 becomes a backfill capacity blocker).
+- `requirements.model` (brief O) is a case-insensitive substring against
+the probe's device model string (`3090` matches
+`NVIDIA GeForce RTX 3090`), expanded through a small documented alias
+table (`v100` ⇄ `pg500` — the Tesla PG500-216 is a V100 board).
+- `requirements.arch` (brief O) matches the device's derived compute
+architecture exactly (`sm_86`, `sm_70`, `gfx1201`, `gfx1151`). ROCm
+cards take the arch from the probe's `rocm-smi --showproductname`
+GFX Version (written as the `arch:<x>` auto-tag); CUDA archs derive
+from the model table. Fail-safe: a device whose architecture cannot be
+derived never matches an arch requirement — the scheduler does not
+guess.
+A VRAM-viable card failing model/arch is skipped by every placement path
+(`placeable`, `fit`, `staticMatch`, lease-preemption viability) and the
+job refuses with the stable reason `capability_mismatch` naming the
+candidate's actual model/arch vs the request; like `runtime_mismatch`
+it is a hardware exclusion and NEVER becomes a backfill blocker. An
+impossible model/arch for the WHOLE registry (no card could ever match
+the label today) folds into the brief N static filter: `unsatisfiable`,
+flow-around like a bad tag.
 
 ## ETA
 

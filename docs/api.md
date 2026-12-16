@@ -14,7 +14,7 @@ Create a job.
       "idempotency_key": "bench-gptq-nightly-2026-12-10",
       "queue": "gpu",
       "requirements": {"gpus": 1, "vram_each_mb": 16000, "tags": ["v100-or-better"],
-                       "runtime": "cuda",
+                       "runtime": "cuda", "model": "v100", "arch": "sm_70",
                        "allow_foreign": false},
       "host_pin": null,
       "command": ["bash", "-lc", "~/bench/run.sh"],
@@ -95,7 +95,7 @@ decoded to zero requirements and admitted unleased):
 
 - **Flat keys are lifted.** Requirement keys sent at the top level
   (`gpus`, `vram_each_mb`, `mem_mb`, `cpus`, `tags`, `host_pin`,
-  `runtime`, `allow_foreign`) with **no** `requirements` object are lifted into one
+  `runtime`, `model`, `arch`, `allow_foreign`) with **no** `requirements` object are lifted into one
   and the submit is accepted — but the job records a
   `store_decision {action: "normalized", reason: "flat_requirements"}`
   event so the broker log always shows the lift. A flat key *alongside* a
@@ -103,10 +103,10 @@ decoded to zero requirements and admitted unleased):
   explicitly wrong-typed value (e.g. `"gpus": "one"`, nested or flat) is
   a 400, never a silent zero.
 - **All-zero requirements on a non-cpu queue are rejected 400:**
-  `requirements are all zero; state what you need (gpus/vram/mem/cpus/runtime) or
+  `requirements are all zero; state what you need (gpus/vram/mem/cpus/runtime/model/arch) or
   submit to the cpu queue`. Zero in every dimension means `gpus == 0 &&
   vram_each_mb == 0 && mem_mb == 0 && cpus == 0` with empty `tags`,
-  empty `host_pin` and empty `runtime` (`allow_foreign` is not a dimension). The `cpu` queue
+  empty `host_pin`, empty `runtime`, empty `model` and empty `arch` (`allow_foreign` is not a dimension). The `cpu` queue
   with zero requirements stays legal.
 - **`requirements.runtime`** (brief M) is an optional GPU-runtime placement
   constraint: `""` (default) accepts any card; `cuda`, `rocm`, or `none`
@@ -115,6 +115,28 @@ decoded to zero requirements and admitted unleased):
   The scheduler refuses to place a runtime-constrained job on cards that
   cannot run it (`why: runtime_mismatch`), and such a refusal never blocks
   backfill of jobs the fleet can actually run.
+- **`requirements.model` / `requirements.arch`** (brief O) target GPUs by
+  CAPABILITY — this is the supported way to point a job at specific
+  hardware; ordinal device keys (`h1:0`, `h1:1`) are probe-order and are
+  **deprecated as targeting** because they renumber when hardware or probe
+  order changes (see the stability warning under devices below).
+  - `model`: case-insensitive substring against the probe's device model
+    string (`"3090"` matches `NVIDIA GeForce RTX 3090`), with a tiny
+    documented alias table for vendor-name drift (`v100` ⇄ `pg500`: the
+    Tesla PG500-216 IS a V100 board). Empty = any.
+  - `arch`: exact case-insensitive match against the device's derived
+    compute architecture — `sm_86` (3090/3060), `sm_70` (V100/PG500),
+    `gfx1201` (R9700), `gfx1151` (Strix 8060S). ROCm cards prefer the
+    authoritative probe value (rocm-smi `--showproductname` GFX Version);
+    CUDA archs derive from the model table. A device whose architecture
+    cannot be derived NEVER matches an arch requirement (fail-safe — the
+    scheduler does not guess). Empty = any.
+  Both are trimmed at submit. Placement refusals report
+  `why: capability_mismatch` (names the candidate, its model/arch, and the
+  requested value) and never block backfill; when NO card in the registry
+  could ever satisfy the model/arch (an impossible label today), the
+  static filter reports `unsatisfiable` and the head flows around like a
+  bad tag.
 - **`cpu_only` (body field, default false)** is the deliberate bypass:
   it permits an all-zero submit on a non-cpu queue. It is validation-only
   — never stored, never echoed in the job view. CLI: `--cpu-only`.
@@ -146,7 +168,7 @@ staleness threshold, or marked `stale` after a failed probe) gets reason
 stale occupancy data refuses fail-safe rather than silently inheriting a
 `foreign_work` block forever.
 
-CLI: `jobd submit --gpus 1 --vram 16g --runtime cuda --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy block --fit-margin 2g --notify https://... --no-cleanup-orphans -- bash -lc '...'` (or `--cpu-only` to deliberately submit an unconstrained job to a non-cpu queue, `--lint-override` to accept a CRITICAL model-size lint)
+CLI: `jobd submit --gpus 1 --vram 16g --runtime cuda --model v100 --arch sm_70 --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy block --fit-margin 2g --notify https://... --no-cleanup-orphans -- bash -lc '...'` (or `--cpu-only` to deliberately submit an unconstrained job to a non-cpu queue, `--lint-override` to accept a CRITICAL model-size lint)
 MCP: `job_submit` (args `cleanup_orphans` (default true), `foreign_policy` (default fit), `fit_margin_mb`, `notify_url` (fleet default + `none`), `cpu_only` (zero-req bypass, validation-only), `lint_override` (model-size lint bypass, validation-only))
 
 ### status / list
@@ -217,8 +239,21 @@ MCP: `job_logs`
     POST /v1/devices/{ext_id}/config   # {max_concurrent, tags, actor}
 CLI: `jobd hosts`, `jobd hosts add <name> <ssh_target>`, `jobd devices`,
      `jobd device config <ext_id> --max-concurrent N --tags a,b`
-     (`jobd devices` shows an AGE column: time since the last successful probe)
+     (`jobd devices` shows an AGE column: time since the last successful probe,
+     and a CAP column: the arch/runtime capability auto-tags)
 MCP: `hosts`, `devices`, `device_config`
+
+> **Device keys are probe-order, not stable (brief O).** The `ext_id`
+> (`host:key`, e.g. `socrates:0`) remains the device IDENTITY for leases,
+> fences, and job `device_ids`, but the ordinal key renumbers when
+> hardware changes or the probe lists cards in a new order — after the
+> socrates hardware change the 3090 became `socrates:0` and the V100
+> moved to `:1`, silently re-pointing anything that pinned by index.
+> Target NEW work by capability instead: `requirements.model` /
+> `requirements.arch` (CLI `--model` / `--arch`), or `host_pin` (host
+> names ARE stable). Leases still acquire by `device_ids`: take the ids
+> from a FRESH `jobd devices` read immediately before acquiring, and
+> re-check them after any hardware change.
 
 ### why (schedulability)
 Why a job has not started.
@@ -228,7 +263,7 @@ Why a job has not started.
 
 Stable reasons: `no_fit`, `fenced`, `not_before`, `depends_on`,
 `blocked_by_lease`, `foreign_work`, `probe_stale`, `foreign_fit`,
-`runtime_mismatch`, `unsatisfiable`.
+`runtime_mismatch`, `capability_mismatch`, `unsatisfiable`.
 `foreign_fit` (migration 007) is a policy=`fit` refusal: the live free
 minus the job's margin was insufficient, e.g.
 `needs 1 gpu(s) with 26000MB free each: candidate h1:gpu0: needs 26000MB + margin 4096MB, live free 30000MB (foreign pids: pid 777 vllm 2000MB)`.
@@ -236,13 +271,18 @@ minus the job's margin was insufficient, e.g.
 runtime excluded by `requirements.runtime`, e.g.
 `needs 1 gpu(s): candidate h1:gpu0 runs runtime "cuda", job requires requirements.runtime "rocm"`
 — a permanent hardware exclusion, not contention.
+`capability_mismatch` (brief O) means every VRAM-viable card fails the
+job's `requirements.model` / `requirements.arch` capability filter, e.g.
+`needs 1 gpu(s): candidate h1:gpu0: device arch sm_86 (model "NVIDIA GeForce RTX 3090"), job requires requirements.arch "sm_70"`
+— the same permanent-hardware-exclusion class as `runtime_mismatch`,
+never a backfill blocker.
 `unsatisfiable` (brief N) means the job's requirements can never match ANY
 device in the fleet under the occupancy-free static filter (device kind,
-runtime, tag labels, vram_each vs card TOTAL) — the incident shape was
+runtime, model substring, derived arch, tag labels, vram_each vs card TOTAL) — the incident shape was
 `requirements.tags: ["cuda"]` when no device/host label contains it, e.g.
 `needs 1 gpu(s) with 10000MB each: no device in the fleet can ever match (static filter): tags="cuda" unmatched (known device tags: [none]; known host tags: [none]; runtimes: [cuda])`.
 Like `foreign_work`/`probe_stale`, neither a `foreign_fit` nor a
-`runtime_mismatch` nor an `unsatisfiable` refusal ever becomes a backfill
+`runtime_mismatch` nor a `capability_mismatch` nor an `unsatisfiable` refusal ever becomes a backfill
 capacity blocker: later jobs flow around such heads instead of starving.
 Event churn (brief N): refusal `store_decision` events are recorded only
 when a job's refusal REASON CHANGES, not once per scheduler tick (the
@@ -300,7 +340,8 @@ job_move, job_logs, job_why_not_scheduled, job_beat, hosts, devices,
 device_config, lease_acquire, lease_release, lease_renew, lease_list,
 fence_set, fence_clear, fence_list, events
 (21 tools). Submit arguments include deadline_s, stall_after_s, notify_url,
-cleanup_orphans, foreign_policy, fit_margin_mb, and legacy
+cleanup_orphans, foreign_policy, fit_margin_mb, model, arch (brief O
+capability targeting), and legacy
 requirements.allow_foreign; job_wait blocks client-side until the job
 turns terminal or its timeout_s elapses (see the wait verb above);
 lease_acquire includes expires_in_s; lease_list/fence_list take an optional

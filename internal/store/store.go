@@ -57,6 +57,8 @@ type Requirements struct {
 	Tags         []string
 	HostPin      string // "" = any host
 	Runtime      string // "" = any; "cuda"|"rocm"|"none" = exact-match device.Runtime placement constraint (brief M)
+	Model        string `json:"model,omitempty"`         // "" = any; case-insensitive substring against device.Model, with scheduler alias expansion, e.g. "3090" matches "NVIDIA GeForce RTX 3090" (brief O — capability targeting)
+	Arch         string `json:"arch,omitempty"`          // "" = any; matches the device's derived compute architecture ('arch:<x>' auto-tag: sm_86 / sm_70 / gfx1201 ...), never an ordinal position (brief O)
 	AllowForeign bool   `json:"allow_foreign,omitempty"` // legacy opt in to devices with foreign occupancy (wire name per docs/data-model.md migration-002 note); store.CreateJob maps it to foreign_policy 'ignore' when the job carries no explicit policy (migration 007)
 }
 

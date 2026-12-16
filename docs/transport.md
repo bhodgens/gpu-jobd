@@ -32,10 +32,23 @@ Run every `probe_interval_s` (default 60s) per host, per runtime:
     nvidia-smi --query-gpu=index,name,memory.total,memory.free \
       --format=csv,noheader,nounits
     rocm-smi --showmeminfo vram --json   # or sysfs for AMD without rocm-smi
+    rocm-smi --showproductname --json    # merged by card key: Card Series ->
+                                         # model, GFX Version -> DeviceReport.Arch
+                                         # (brief O: the arch:<x> auto-tag —
+                                         # gfx1201 on the R9700, gfx1151 on
+                                         # Strix; absent -> the scheduler's
+                                         # model table falls back, unknown
+                                         # models derive no arch)
     sysctl hw.ncpu hw.memsize            # /proc equivalents on Linux
     cat /proc/loadavg (first field)      # or sysctl -n vm.loadavg: host load1
                                          # (brief T lease-activity evidence;
                                          # absent -> -1 / NULL in the store)
+
+Probe order is what numbers the device keys (`host:0`, `gpu0`, `card0`) —
+and probe order changes when hardware changes (the socrates renumbering).
+That is why device keys are identity-only (leases/logs) and job targeting
+is capability-based (requirements model/arch/runtime); see
+docs/data-model.md "Selection model".
 
 Unreachable probe = host state `unreachable`; its devices stop admitting new
 jobs but running jobs keep their state (they may still be alive; poll will

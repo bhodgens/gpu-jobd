@@ -142,6 +142,8 @@ type requirementsBody struct {
 	Tags          []string `json:"tags"`
 	HostPin       string   `json:"host_pin"`
 	Runtime       string   `json:"runtime"`
+	Model         string   `json:"model"` // brief O: case-insensitive model substring (e.g. "3090", "v100")
+	Arch          string   `json:"arch"`  // brief O: compute architecture (e.g. "sm_86", "gfx1201")
 	AllowForeign  bool     `json:"allow_foreign"`
 	ForeignPolicy string   `json:"foreign_policy"`
 	FitMarginMB   *int64   `json:"fit_margin_mb"`
@@ -192,6 +194,8 @@ func (b submitBodyIn) toSubmitRequest() SubmitRequest {
 			Tags:         b.Requirements.Tags,
 			HostPin:      b.Requirements.HostPin,
 			Runtime:      b.Requirements.Runtime,
+			Model:        b.Requirements.Model,
+			Arch:         b.Requirements.Arch,
 			AllowForeign: b.Requirements.AllowForeign,
 		},
 		HostPin:        b.HostPin,

@@ -33,17 +33,26 @@ same broker API.
 and `mcp`):
 
 - `submit` - queue a job (`--queue --gpus --vram --mem --cpus --tags
-  --host-pin --runtime --est --deadline --stall-after --not-before --after
+  --host-pin --runtime --model --arch --est --deadline --stall-after --not-before --after
   --may-preempt --priority --notify --foreign-policy
   --fit-margin --no-cleanup-orphans --cpu-only --lint-override`; defaults: policy `fit`,
   orphan cleanup on, notify = broker `JOBD_NOTIFY_URL`). Submits must
   state at least one requirement dimension (gpus/vram/mem/cpus/tags/
-  host-pin/runtime) on a non-cpu queue, or pass `--cpu-only`; flat requirement
+  host-pin/runtime/model/arch) on a non-cpu queue, or pass `--cpu-only`; flat requirement
   keys sent outside `requirements` are normalized into it and logged.
   `--runtime cuda|rocm|none` pins placement to devices whose probed GPU
   runtime matches exactly (empty = any); a fleet with no runtime-capable
   card answers `jobd why` = `runtime_mismatch` instead of silently
   admitting the job onto a card that cannot run it.
+  **Target GPUs by capability, never by ordinal position** (brief O):
+  `--model v100` (case-insensitive substring of the device model, with
+  `v100`⇄`pg500` aliases) and `--arch sm_70|sm_86|gfx1201` (derived
+  compute architecture; the rocm probe's GFX Version wins over the model
+  table). Device keys like `socrates:0` are probe-order and renumber
+  after hardware changes - they remain lease/log identity but are
+  deprecated for pointing new work; a fleet with no card satisfying
+  model/arch answers `jobd why` = `capability_mismatch` (or
+  `unsatisfiable` when no device could ever match).
   GPU submits are additionally pre-flight **linted** for model size: the
   broker scans the command (incl. quoted `bash -c` strings) for
   `-m/--model*/--lora*` weight paths, sums llama.cpp shard sizes on its
@@ -166,8 +175,9 @@ export JOBD_URL=http://broker-host:7677
 
 # submit work (the scheduler POSIX-quotes each argv element when
 # launching, so `bash -lc '<multi-word script>'` arrives intact — see
-# incident job 326)
-./jobd submit --queue gpu --gpus 1 --vram 16g --runtime cuda --est 45m -- bash -lc './train.sh'
+# incident job 326). Target the card by CAPABILITY (--model), never by
+# ordinal device index — probe order renumbers after hardware changes.
+./jobd submit --queue gpu --gpus 1 --vram 16g --model v100 --arch sm_70 --est 45m -- bash -lc './train.sh'
 ./jobd list
 ./jobd status 1
 ./jobd why 1

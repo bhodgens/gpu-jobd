@@ -159,6 +159,8 @@ func (v JobView) MarshalJSON() ([]byte, error) {
 		Tags         []string `json:"tags"`
 		HostPin      string   `json:"host_pin"`
 		Runtime      string   `json:"runtime"`
+		Model        string   `json:"model"`
+		Arch         string   `json:"arch"`
 		AllowForeign bool     `json:"allow_foreign"`
 	}
 	m["requirements"] = reqShape{
@@ -169,6 +171,8 @@ func (v JobView) MarshalJSON() ([]byte, error) {
 		Tags:         v.Req.Tags,
 		HostPin:      v.Req.HostPin,
 		Runtime:      v.Req.Runtime,
+		Model:        v.Req.Model,
+		Arch:         v.Req.Arch,
 		AllowForeign: v.Req.AllowForeign,
 	}
 	setInt := func(key string, p *int64) {
@@ -263,6 +267,14 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 	default:
 		return JobView{}, false, fmt.Errorf("requirements.runtime must be one of cuda|rocm|none (empty = any), got %q", req.Requirements.Runtime)
 	}
+	// requirements.model / requirements.arch (brief O): capability
+	// targeting, replacing ordinal device pinning. Both are free-form
+	// strings (model = case-insensitive substring, arch = compute
+	// architecture like sm_86/gfx1201) — no enum to check, but they are
+	// trimmed so a whitespace-only value counts as "any" and never
+	// silently unsatisfies every device.
+	req.Requirements.Model = strings.TrimSpace(req.Requirements.Model)
+	req.Requirements.Arch = strings.TrimSpace(req.Requirements.Arch)
 	// cleanup_orphans defaults TRUE (brief R): an absent field (nil) opts
 	// in; only an explicit false disables the post-exit sweep.
 	cleanupOrphans := req.CleanupOrphans == nil || *req.CleanupOrphans

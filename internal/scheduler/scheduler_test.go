@@ -44,10 +44,12 @@ func iptr(v int64) *int64 { return &v }
 // stableReason reports whether reason is one of the stable documented
 // why-not-scheduled strings. (Brief N: "unsatisfiable" joins the set; the
 // later reasons foreign_work/probe_stale/foreign_fit/runtime_mismatch are
-// asserted directly by their own suites and were never added here.)
+// asserted directly by their own suites and were never added here; brief O
+// adds capability_mismatch to the set because its own suite asserts the
+// fixture helper's stable-string pin for mixed fleets.)
 func stableReason(reason string) bool {
 	switch reason {
-	case "no_fit", "fenced", "not_before", "depends_on", "blocked_by_lease", "unsatisfiable":
+	case "no_fit", "fenced", "not_before", "depends_on", "blocked_by_lease", "unsatisfiable", "capability_mismatch":
 		return true
 	}
 	return false

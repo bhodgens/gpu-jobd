@@ -749,6 +749,12 @@ function openSubmitModal() {
   ]);
   runtime.value = "";
   const runtimeWrap = h("label", { cls: "frow" }, [h("span", { cls: "flab", text: "runtime" }), runtime]);
+  // Capability targeting (brief O): prefer these over ordinal device
+  // pins — device keys are probe-order and renumber after hardware changes.
+  const model = f("model", "model (e.g. 3090, v100)");
+  model.input.placeholder = "GPU model substring, case-insensitive";
+  const arch = f("arch", "arch (e.g. sm_70, gfx1201)");
+  arch.input.placeholder = "compute architecture; unknown-model cards never match";
   const est = f("est", "est (45m/2h/3600s)");
   const deadline = f("deadline", "deadline (dur)");
   const stall = f("stall", "stall-after (dur)");
@@ -809,6 +815,7 @@ function openSubmitModal() {
     h("div", { cls: "fgrid" }, [
       queue.wrap, submitter.wrap, cmdWrap,
       gpus.wrap, vram.wrap, mem.wrap, cpus.wrap, tags.wrap, hostpin.wrap, runtimeWrap,
+      model.wrap, arch.wrap,
       est.wrap, deadline.wrap, stall.wrap, notBefore.wrap, depends.wrap, prioWrap,
       preTags.wrap, notify.wrap, policyWrap, fitMargin.wrap, chkWrap,
     ]),
@@ -832,6 +839,8 @@ function openSubmitModal() {
         tags: csv(tags.input.value),
         host_pin: hostpin.input.value.trim(),
         runtime: runtime.value,
+        model: model.input.value.trim(),
+        arch: arch.input.value.trim(),
         foreign_policy: policy.value,
         fit_margin_mb: parseInt(fitMargin.input.value || "0", 10) || 0,
       },

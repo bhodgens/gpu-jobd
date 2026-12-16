@@ -54,20 +54,20 @@ func tagsSubset(want, have []string) bool {
 }
 
 // staticMatch is the placement predicate with ALL occupancy state
-// removed: kind fit (gpu devices host gpu-demand jobs), runtime match
-// (Requirements.Runtime exact, mirrors runtimeMatch), device tags (every
-// required tag present in d.Tags), and vram_each_mb <= *d.VRAMTotalMB
-// (nil total = never-probed = unknown = passes, mirroring the existing
-// nil-free pass in fit). Fences, leases, job occupancy, foreign verdicts,
-// probe freshness, live free VRAM, max_concurrent and host STATE are
-// deliberately absent: they are dynamic/removable inputs the normal fit
-// pass already weighs, and none of them may ever make a job
-// "unsatisfiable".
+// removed: kind fit (gpu devices host gpu-demand jobs), capability match
+// (runtime/model/arch; mirrors capabilityMatch — brief M runtime plus
+// brief O model substring and derived-arch), device tags (every required
+// tag present in d.Tags), and vram_each_mb <= *d.VRAMTotalMB (nil total =
+// never-probed = unknown = passes, mirroring the existing nil-free pass in
+// fit). Fences, leases, job occupancy, foreign verdicts, probe freshness,
+// live free VRAM, max_concurrent and host STATE are deliberately absent:
+// they are dynamic/removable inputs the normal fit pass already weighs,
+// and none of them may ever make a job "unsatisfiable".
 func staticMatch(d store.Device, j *store.Job) bool {
 	if d.Kind != "gpu" {
 		return false
 	}
-	if !runtimeMatch(d, j) {
+	if !capabilityMatch(d, j) {
 		return false
 	}
 	if !tagsSubset(j.Req.Tags, d.Tags) {
@@ -177,6 +177,43 @@ func (f *fleet) staticUnsat(j *store.Job) (string, bool) {
 			if !universe[w] {
 				offenders = append(offenders, fmt.Sprintf("tags=%q unmatched", w))
 			}
+		}
+	}
+	// Model (brief O): no card in the pool reports a model containing the
+	// requested substring (aliases included). Like a required tag, this
+	// names an impossible label today; a later hardware change re-admits
+	// the job on the next tick because the check runs every admission
+	// pass, not once.
+	if j.Req.Model != "" {
+		found := false
+		for _, d := range pool {
+			if modelMatch(d, j.Req.Model) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			offenders = append(offenders, fmt.Sprintf(
+				"model=%q matches no device model in the pool", j.Req.Model))
+		}
+	}
+	// Arch (brief O): no card's derived capability string (probe GFX
+	// tag or model table) equals the requested architecture. Folded into
+	// the static filter so an impossible arch head flows around like a
+	// tag instead of registering a backfill blocker; unknown-model
+	// devices derive arch "" and never match an arch requirement
+	// (fail-safe).
+	if j.Req.Arch != "" {
+		found := false
+		for _, d := range pool {
+			if archMatch(d, j.Req.Arch) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			offenders = append(offenders, fmt.Sprintf(
+				"arch=%q matches no device's known compute architecture", j.Req.Arch))
 		}
 	}
 	// VRAM: every card's known total is below the per-card demand.

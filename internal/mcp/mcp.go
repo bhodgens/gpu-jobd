@@ -430,13 +430,15 @@ type tool struct {
 var allTools = []tool{
 	{
 		name:        "job_submit",
-		description: "Create a job. Arguments mirror the POST /v1/jobs body (snake_case). Put resource needs inside the \"requirements\" object (gpus/vram_each_mb/mem_mb/cpus/tags/host_pin/runtime/allow_foreign; runtime is '' = any or one of cuda|rocm|none, exact-match against the device GPU runtime); flat top-level copies of those keys are normalized into requirements but the broker logs it. A job with all-zero requirements on a non-cpu queue is rejected: state what you need (gpus/vram/mem/cpus/runtime) or submit to the cpu queue; pass cpu_only:true to deliberately submit an unconstrained job to a non-cpu queue.",
+		description: "Create a job. Arguments mirror the POST /v1/jobs body (snake_case). Put resource needs inside the \"requirements\" object (gpus/vram_each_mb/mem_mb/cpus/tags/host_pin/runtime/model/arch/allow_foreign; runtime is '' = any or one of cuda|rocm|none, exact-match against the device GPU runtime; model is a case-insensitive GPU model substring like '3090' or 'v100'; arch is a compute architecture like 'sm_86' or 'gfx1201'. Target GPUs by CAPABILITY (model/arch/runtime), never by ordinal device position — device keys are probe-order and renumber when hardware changes. Flat top-level copies of those keys are normalized into requirements but the broker logs it. A job with all-zero requirements on a non-cpu queue is rejected: state what you need (gpus/vram/mem/cpus/runtime/model/arch) or submit to the cpu queue; pass cpu_only:true to deliberately submit an unconstrained job to a non-cpu queue.",
 		inputSchema: schema(map[string]map[string]any{
 			"idempotency_key":  str(),
 			"queue":            str(),
 			"requirements":     obj(),
 			"host_pin":         str(),
 			"runtime":          desc(enumStr("cuda", "rocm", "none"), "require a GPU device runtime (exact-match against the probe's device runtime); omit for any (brief M)"),
+			"model":            desc(str(), "require a GPU model substring, case-insensitive (e.g. '3090' matches 'NVIDIA GeForce RTX 3090'; 'v100' also matches a PG500-216 alias); omit for any (brief O capability targeting)"),
+			"arch":             desc(str(), "require a compute architecture (e.g. sm_86, sm_70, gfx1201); matched against the device's derived architecture; unknown-model cards never match; omit for any (brief O)"),
 			"command":          arr(),
 			"est_duration_s":   num(),
 			"deadline_s":       num(),

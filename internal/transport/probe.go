@@ -151,6 +151,15 @@ func ParseRocmSmiJSON(b []byte) ([]DeviceReport, error) {
 		if series, ok := cardString(card, "Card Series"); ok && series != "" {
 			r.Model = series
 		}
+		// Brief O: `rocm-smi --showproductname --json` (merged into the
+		// same card entries above) carries "GFX Version" — the card's
+		// compute architecture (e.g. gfx1201 on the R9700, gfx1151 on
+		// Strix Halo). This is the authoritative arch source; the
+		// scheduler only falls back to its model table when a probe
+		// reports none.
+		if gfx, ok := cardString(card, "GFX Version"); ok {
+			r.Arch = strings.ToLower(strings.TrimSpace(gfx))
+		}
 		if vram, ok := card["vram"].(map[string]any); ok {
 			if v, ok := cardValue(vram, "total"); ok {
 				r.VRAMTotalMB = &v

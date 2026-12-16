@@ -25,6 +25,14 @@ type DeviceReport struct {
 	Runtime     string // "cuda" | "rocm"
 	VRAMTotalMB *int64
 	VRAMFreeMB  *int64
+	// Arch is the compute architecture the probe reported directly for
+	// this card (ROCm: rocm-smi --showproductname "GFX Version", e.g.
+	// "gfx1201"). Empty when the tool did not report one — the
+	// scheduler derives a best-effort arch from the model name (brief
+	// O capability targeting). CUDA cards carry no probe-reported arch
+	// today (nvidia-smi has no such field); sm_xx comes from the model
+	// map.
+	Arch string
 	// UUID is the accelerator's stable hardware UUID when the probe
 	// could resolve one (nvidia-smi gpu_uuid). Empty means unknown.
 	UUID string

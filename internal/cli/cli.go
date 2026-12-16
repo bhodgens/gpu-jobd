@@ -371,6 +371,8 @@ type reqFlags struct {
 	tags    string
 	pin     string
 	runtime string
+	model   string
+	arch    string
 }
 
 func cmdSubmit(argv []string) int {
@@ -384,6 +386,11 @@ func cmdSubmit(argv []string) int {
 	fs.StringVar(&rf.tags, "tags", "", "comma-separated requirement tags")
 	fs.StringVar(&rf.pin, "host-pin", "", "pin to one host name")
 	fs.StringVar(&rf.runtime, "runtime", "", "require a GPU device runtime (cuda|rocm|none); empty = any (brief M)")
+	// Capability targeting (brief O): target GPUs by MODEL/ARCH, never by
+	// ordinal device position — device keys are probe-order and renumber
+	// after hardware changes.
+	fs.StringVar(&rf.model, "model", "", "require a GPU model substring, case-insensitive (e.g. 3090, v100, pg500); empty = any (brief O)")
+	fs.StringVar(&rf.arch, "arch", "", "require a compute architecture (e.g. sm_86, sm_70, gfx1201); empty = any (brief O)")
 	queue := fs.String("queue", "default", "queue name")
 	est := fs.String("est", "", "estimated duration (45m | 2700s | 2h)")
 	deadline := fs.String("deadline", "", "hard runtime limit (45m | 2700s | 2h); past it the watchdog TERM/KILLs the job")
@@ -486,13 +493,17 @@ func cmdSubmit(argv []string) int {
 	// instead of a round-trip; the server enforces the same rule. A
 	// deliberately unconstrained non-cpu-queue submit opts in with
 	// --cpu-only, which sets the validation-only body field.
-	// --runtime counts as a dimension (brief M).
+	// --runtime counts as a dimension (brief M); --model/--arch count as
+	// stated requirements (brief O).
 	if rf.runtime != "" && rf.runtime != "cuda" && rf.runtime != "rocm" && rf.runtime != "none" {
 		fmt.Fprintf(os.Stdout, "jobd submit: bad --runtime %q (want cuda|rocm|none)\n", rf.runtime)
 		return exitUse
 	}
+	rf.model = strings.TrimSpace(rf.model)
+	rf.arch = strings.TrimSpace(rf.arch)
 	reqZero := rf.gpus == 0 && vramMB == 0 && rf.memMB == 0 && rf.cpus == 0 &&
-		rf.tags == "" && rf.pin == "" && rf.runtime == ""
+		rf.tags == "" && rf.pin == "" && rf.runtime == "" &&
+		rf.model == "" && rf.arch == ""
 	if reqZero && *queue != "cpu" && !*cpuOnly {
 		fmt.Fprintf(os.Stdout, "jobd submit: %s\n", api.ZeroRequirementsMessage)
 		return exitUse
@@ -509,6 +520,8 @@ func cmdSubmit(argv []string) int {
 			"tags":          parseComma(rf.tags),
 			"host_pin":      rf.pin,
 			"runtime":       rf.runtime,
+			"model":         rf.model,
+			"arch":          rf.arch,
 			"allow_foreign": *allowForeign,
 		},
 		"command":          cmd,
@@ -950,6 +963,7 @@ func cmdDevices(argv []string) int {
 		rows = append(rows, []string{
 			fmt.Sprint(d["id"]), fmt.Sprint(d["host_id"]),
 			fmt.Sprint(d["device_key"]), fmt.Sprint(d["model"]),
+			capabilityCell(d["tags"]),
 			fmt.Sprint(orDash(d["vram_free_mb"])), fmt.Sprint(d["state"]),
 			fmt.Sprint(d["fenced"]),
 			fmt.Sprint(orDash(d["foreign_occupied"])),
@@ -957,8 +971,26 @@ func cmdDevices(argv []string) int {
 			probeAge(d["last_probe_at"]),
 		})
 	}
-	table([]string{"ID", "HOST", "DEVICE", "MODEL", "VRAM FREE MB", "STATE", "FENCED", "FOREIGN", "OCCUPIED", "AGE"}, rows)
+	table([]string{"ID", "HOST", "DEVICE", "MODEL", "CAP", "VRAM FREE MB", "STATE", "FENCED", "FOREIGN", "OCCUPIED", "AGE"}, rows)
 	return exitOK
+}
+
+// capabilityCell renders a device's capability auto-tags (arch:<x>/
+// runtime:<x>/model:<x>, brief O) compactly for the human devices table:
+// the arch (or "-"), then runtime. Operators target by these values via
+// --model/--arch, never by the ordinal DEVICE column (probe-order, not
+// stable across hardware changes).
+func capabilityCell(tagsV any) string {
+	arch, runtime := "-", "-"
+	for _, t := range toStrings(tagsV) {
+		if v, ok := strings.CutPrefix(t, "arch:"); ok {
+			arch = v
+		}
+		if v, ok := strings.CutPrefix(t, "runtime:"); ok {
+			runtime = v
+		}
+	}
+	return arch + "/" + runtime
 }
 
 // probeAge renders seconds since the last successful probe as a compact

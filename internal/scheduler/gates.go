@@ -154,6 +154,12 @@ func (s *Scheduler) fitRefusalDetail(f *fleet, j *store.Job, out fitOutcome, rea
 		// misleading.
 		return fmt.Sprintf("%s: candidate %s runs runtime %q, job requires requirements.runtime %q",
 			req, out.runtimeMismatchExt, out.runtimeMismatchRun, j.Req.Runtime)
+	case reason == "capability_mismatch":
+		// Brief O: every VRAM-viable candidate fails the job's
+		// requirements.model / requirements.arch capability filter —
+		// name the candidate and the device-vs-requested values.
+		return fmt.Sprintf("%s: candidate %s: %s",
+			req, out.capabilityMismatchExt, out.capabilityMismatchDetail)
 	case viable < need:
 		return fmt.Sprintf("%s: only %d fitting gpu slot(s) found (best %s has %dMB free)",
 			req, viable, bestExt, bestFree)
@@ -311,10 +317,11 @@ func (s *Scheduler) viableCandidate(f *fleet, j *store.Job, extID string) bool {
 			if d.ExtID != extID || f.fenced[d.ExtID] {
 				continue
 			}
-			// A card whose runtime cannot run the job is not a
-			// plausible landing spot either (brief M): revoking the
-			// lease over it would not make the job schedulable.
-			if !runtimeMatch(d, j) {
+			// A card whose runtime/model/arch cannot satisfy the job
+			// is not a plausible landing spot either (brief M + O):
+			// revoking the lease over it would not make the job
+			// schedulable.
+			if !capabilityMatch(d, j) {
 				continue
 			}
 			// A foreign-occupied device is not a plausible landing spot
@@ -432,7 +439,8 @@ func (s *Scheduler) Estimate(jobID int64) (Estimate, error) {
 // WhyNotScheduled returns the last recorded refusal reason for jobID: one
 // of the stable documented strings ("no_fit", "fenced", "not_before",
 // "depends_on", "blocked_by_lease", "foreign_work", "probe_stale",
-// "foreign_fit", "runtime_mismatch", "unsatisfiable"), or "" when the job
+// "foreign_fit", "runtime_mismatch", "capability_mismatch",
+// "unsatisfiable"), or "" when the job
 // has no recorded refusal (admitted since, or never evaluated).
 func (s *Scheduler) WhyNotScheduled(jobID int64) (string, error) {
 	return s.why[jobID], nil
