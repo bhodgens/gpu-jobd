@@ -385,6 +385,10 @@ func assembleInventory(out string) (DeviceInventory, error) {
 		}
 	}
 	if pids, err := ParseRocmPIDsJSON([]byte(sections[secRocmPIDs])); err == nil && rocmProbed {
+		// pids may be a non-nil empty map: with rocmProbed that is an
+		// authoritative idle verdict, so attachForeign must still run
+		// (trustedEmpty) to hand every rocm device the explicit empty
+		// slice that clears stale occupied marks (issue #94 class).
 		unattributed = append(unattributed, attachForeign(&inv, pids, true, "rocm")...)
 	}
 	inv.HostForeign = unattributed
@@ -408,11 +412,17 @@ func assembleInventory(out string) (DeviceInventory, error) {
 // device (catch-all key "*" or an unknown card key).
 //
 // trustedEmpty (issue #94): when the occupancy query ran against live
-// GPU tooling, a device with NO rows gets an explicit empty (non-nil)
-// ForeignPIDs slice - an authoritative CLEAN verdict the store can use
-// to clear a previously stale occupied mark. When the query could not
-// run, devices keep nil = unknown and stale marks are preserved instead
-// of being falsely cleared.
+// GPU tooling AND saw zero processes overall, a device with NO rows gets
+// an explicit empty (non-nil) ForeignPIDs slice - an authoritative CLEAN
+// verdict the store can use to clear a previously stale occupied mark.
+// When a NON-EMPTY map arrives, no card is marked clean: unattributed /
+// catch-all processes are host-wide and per-card attribution is
+// unreliable (the real rocm-smi flat-string shape's engine index has been
+// observed pointing at the wrong card — a 31.5GB engine on card0
+// reported idx=1), so cards without rows stay nil = unknown instead of
+// receiving a fabricated clean verdict while the host is busy. When the
+// query could not run, devices keep nil = unknown and stale marks are
+// preserved instead of being falsely cleared.
 func attachForeign(inv *DeviceInventory, byKey map[string][]ForeignProcess, trustedEmpty bool, runtime string) []ForeignProcess {
 	var host []ForeignProcess
 	for key, procs := range byKey {
@@ -430,7 +440,7 @@ func attachForeign(inv *DeviceInventory, byKey map[string][]ForeignProcess, trus
 			host = append(host, procs...)
 		}
 	}
-	if trustedEmpty {
+	if trustedEmpty && len(byKey) == 0 {
 		for i := range inv.Devices {
 			// Only clear devices this query actually governs: an empty
 			// nvidia compute-apps output says nothing about rocm cards.

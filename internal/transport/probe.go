@@ -189,30 +189,70 @@ func ParseRocmSmiJSON(b []byte) ([]DeviceReport, error) {
 // matches one of the probed card keys (rocm device keys are "card0"...)
 // is keyed by that card; everything else is keyed under
 // ForeignCatchAllKey ("*", host-wide) so unattributed processes become
-// visible without lying about which card holds them. Malformed JSON is
-// an error; valid JSON with no process entries yields a nil map (unknown,
-// matching the nvidia parser's contract for absent tool output).
+// visible without lying about which card holds them.
+//
+// Occupancy semantics (issue #94 class, fix 2026-12): a non-nil map with
+// no entries is an AUTHORITATIVE CLEAN verdict, not unknown. Idle
+// rocm-smi --showpids legitimately produces empty output or "{}" — and
+// tool-absent ambiguity is resolved upstream by assembleInventory's
+// rocmProbed gate (a host with no rocm-smi never lists cards), so here a
+// silent parse means "no compute processes" and must clear a stale
+// occupied mark. Output containing no JSON document at all (garbage or a
+// crash banner without --json payload), or a JSON document that fails to
+// decode, is an error = unknown. Leading non-JSON noise (version banners,
+// WARN lines, a TTY table header) before the JSON is skipped.
 func ParseRocmPIDsJSON(b []byte) (map[string][]ForeignProcess, error) {
-	b = bytes.TrimSpace(b)
-	if len(b) == 0 {
-		return nil, nil // tool absent or silent (`|| true`): occupancy unknown
-	}
-	var root any
-	if err := json.Unmarshal(b, &root); err != nil {
-		return nil, fmt.Errorf("transport: rocm-smi --showpids JSON: %w", err)
-	}
 	out := make(map[string][]ForeignProcess)
-	walkRocmPIDs(root, out)
-	if len(out) == 0 {
-		return nil, nil
+	doc := bytes.TrimSpace(minusRocmJSON(b))
+	if len(doc) == 0 {
+		return out, nil // silent (empty) output from a live tool: no processes
+	}
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	sawEntry := false
+	for dec.More() {
+		var root any
+		if err := dec.Decode(&root); err != nil {
+			if !sawEntry {
+				return nil, fmt.Errorf("transport: rocm-smi --showpids JSON: %w", err)
+			}
+			break // trailing garbage after valid docs: keep what decoded
+		}
+		sawEntry = true
+		walkRocmPIDs(root, out)
+	}
+	if !sawEntry {
+		return nil, fmt.Errorf("transport: rocm-smi --showpids JSON: no JSON document")
 	}
 	return out, nil
 }
 
+// minusRocmJSON returns b from the first JSON object/array opener onward,
+// skipping any leading non-JSON lines rocm-smi prints before its JSON
+// (version banners, "WARN" lines). If no opener exists the input is
+// returned unchanged (banner-only / empty cases are handled by the
+// caller's decode attempt).
+func minusRocmJSON(b []byte) []byte {
+	i := bytes.IndexByte(b, '{')
+	j := bytes.IndexByte(b, '[')
+	switch {
+	case i < 0 && j < 0:
+		return b
+	case i < 0:
+		return b[j:]
+	case j < 0:
+		return b[i:]
+	case i < j:
+		return b[i:]
+	default:
+		return b[j:]
+	}
+}
+
 // walkRocmPIDs recursively visits JSON objects, collecting any that look
-// like a process entry (have a numeric "pid" field). Visits are
-// depth-first; an entry object's own children are not re-visited as
-// entries, so nesting oddities cannot double-count.
+// like a process entry (have a numeric "pid" field, or a map key of the
+// real-rocm-smi "PID<pid>" flat-string shape). Visits are depth-first;
+// an entry object's own children are not re-visited as entries, so
+// nesting oddities cannot double-count.
 func walkRocmPIDs(v any, out map[string][]ForeignProcess) {
 	switch node := v.(type) {
 	case map[string]any:
@@ -220,7 +260,27 @@ func walkRocmPIDs(v any, out map[string][]ForeignProcess) {
 			out[key] = append(out[key], fp)
 			return
 		}
-		for _, child := range node {
+		for k, child := range node {
+			// Live `rocm-smi --showpids --json` shape (borg capture
+			// 2026-12-16): {"system":{"PID1518":"vllm, 0, 2097152, 0,
+			// unknown", ...}} — pid lives in the KEY and the value is a
+			// comma string, not an object with a numeric "pid" field.
+			// Without this branch the parse returns an empty map, which
+			// upstream reads as an AUTHORITATIVE CLEAN verdict while the
+			// host is busy. Treat the entry as consumed (no recursion
+			// into its value).
+			if s, isStr := child.(string); isStr {
+				if fp, ok := rocmPidFlatEntry(k, s); ok {
+					// No card attribution: the index field inside the
+					// string is NOT reliably our cardN key — the live
+					// capture reported the 31.5GB engine (which sits on
+					// card0 R9700) with idx=1, while our card1 is a
+					// 512MB iGPU. Guessing from idx would lie, so the
+					// process goes host-wide under the catch-all key.
+					out[ForeignCatchAllKey] = append(out[ForeignCatchAllKey], fp)
+					continue
+				}
+			}
 			walkRocmPIDs(child, out)
 		}
 	case []any:
@@ -228,6 +288,35 @@ func walkRocmPIDs(v any, out map[string][]ForeignProcess) {
 			walkRocmPIDs(child, out)
 		}
 	}
+}
+
+// rocmPidFlatEntry parses the real rocm-smi --showpids flat-string entry:
+// key "PID<pid>", value "<name>, <idx>, <used_bytes>, <n>, <label>". The
+// pid comes from the key; Name is field 0 and VRAMMB is field 2 converted
+// bytes -> MiB (missing/unparseable field 2 leaves VRAMMB 0 = unknown).
+// ok is false unless the key matches ^PID[0-9]+$ with a positive pid.
+func rocmPidFlatEntry(key, value string) (ForeignProcess, bool) {
+	if !strings.HasPrefix(key, "PID") {
+		return ForeignProcess{}, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(key[len("PID"):]))
+	if err != nil || pid <= 0 {
+		return ForeignProcess{}, false
+	}
+	fields := strings.Split(value, ",")
+	name := strings.TrimSpace(fields[0])
+	if name == "" || strings.EqualFold(name, "unknown") {
+		name = ""
+	}
+	fp := ForeignProcess{PID: pid, Name: name}
+	// Field 1 is the engine index (unreliable, deliberately ignored — see
+	// walkRocmPIDs); field 2 is used VRAM in bytes.
+	if len(fields) >= 3 {
+		if bytesUsed, perr := strconv.ParseInt(strings.TrimSpace(fields[2]), 10, 64); perr == nil && bytesUsed > 0 {
+			fp.VRAMMB = bytesUsed / bytesPerMiB
+		}
+	}
+	return fp, true
 }
 
 // rocmPidEntry converts an object with a parseable "pid" field into a

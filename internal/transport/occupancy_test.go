@@ -177,25 +177,32 @@ func TestParseRocmPIDsJSON(t *testing.T) {
 	}
 }
 
-// Malformed JSON is an error; empty output is nil-map unknown; neither panics.
+// Malformed JSON is an error; empty/banner-only or no-entry JSON from a
+// tool proven alive is a non-nil empty map = authoritative CLEAN
+// (issue #94 class fix); neither path panics.
 func TestParseRocmPIDsJSONEdgeCases(t *testing.T) {
 	if _, err := transport.ParseRocmPIDsJSON([]byte("{not json")); err == nil {
 		t.Errorf("malformed JSON: err = nil, want error")
 	}
-	got, err := transport.ParseRocmPIDsJSON([]byte(""))
-	if err != nil {
-		t.Errorf("empty input: unexpected error: %v", err)
+	for _, in := range []string{"", "\n", "   \n	 "} {
+		got, err := transport.ParseRocmPIDsJSON([]byte(in))
+		if err != nil {
+			t.Errorf("empty input %q: unexpected error: %v", in, err)
+		}
+		if got == nil {
+			t.Errorf("empty input %q: got nil map, want non-nil empty (trusted clean)", in)
+		}
+		if len(got) != 0 {
+			t.Errorf("empty input %q: got %v, want no entries", in, got)
+		}
 	}
-	if got != nil {
-		t.Errorf("empty input: got %v, want nil map", got)
-	}
-	// Valid JSON with no pid entries: nil map (unknown), no panic.
-	got, err = transport.ParseRocmPIDsJSON([]byte(`{"card0": {"some": "field"}}`))
+	// Valid JSON with no pid entries: non-nil empty map (clean verdict).
+	got, err := transport.ParseRocmPIDsJSON([]byte(`{"card0": {"some": "field"}}`))
 	if err != nil {
 		t.Errorf("no-entry JSON: unexpected error: %v", err)
 	}
-	if got != nil {
-		t.Errorf("no-entry JSON: got %v, want nil map", got)
+	if got == nil {
+		t.Errorf("no-entry JSON: got nil map, want non-nil empty (trusted clean)")
 	}
 }
 
