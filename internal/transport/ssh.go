@@ -376,7 +376,9 @@ func assembleInventory(out string) (DeviceInventory, error) {
 	// returned no rows, which means nothing is running, not "no data".
 	var unattributed []ForeignProcess
 	if apps, err := ParseNvidiaApps([]byte(sections[secCUDAApps]), uuidToKey); err == nil && uuidToKey != nil {
-		unattributed = append(unattributed, attachForeign(&inv, apps, true, "cuda")...)
+		// cuda: per-card clean is authoritative even on a busy host
+		// (gpu_uuid attribution), so busyClean=true.
+		unattributed = append(unattributed, attachForeign(&inv, apps, true, "cuda", true)...)
 	}
 	rocmProbed := false
 	for i := range inv.Devices {
@@ -389,7 +391,10 @@ func assembleInventory(out string) (DeviceInventory, error) {
 		// authoritative idle verdict, so attachForeign must still run
 		// (trustedEmpty) to hand every rocm device the explicit empty
 		// slice that clears stale occupied marks (issue #94 class).
-		unattributed = append(unattributed, attachForeign(&inv, pids, true, "rocm")...)
+		// ROCm per-card "no rows" on a busy host is NOT a clean verdict
+		// (engine index unreliable), so busyClean=false: only a fully
+		// idle host (len(byKey)==0) gets the fill.
+		unattributed = append(unattributed, attachForeign(&inv, pids, true, "rocm", false)...)
 	}
 	inv.HostForeign = unattributed
 
@@ -411,19 +416,30 @@ func assembleInventory(out string) (DeviceInventory, error) {
 // returns the processes that could not be attributed to any probed
 // device (catch-all key "*" or an unknown card key).
 //
-// trustedEmpty (issue #94): when the occupancy query ran against live
-// GPU tooling AND saw zero processes overall, a device with NO rows gets
-// an explicit empty (non-nil) ForeignPIDs slice - an authoritative CLEAN
-// verdict the store can use to clear a previously stale occupied mark.
-// When a NON-EMPTY map arrives, no card is marked clean: unattributed /
-// catch-all processes are host-wide and per-card attribution is
-// unreliable (the real rocm-smi flat-string shape's engine index has been
-// observed pointing at the wrong card — a 31.5GB engine on card0
-// reported idx=1), so cards without rows stay nil = unknown instead of
-// receiving a fabricated clean verdict while the host is busy. When the
-// query could not run, devices keep nil = unknown and stale marks are
-// preserved instead of being falsely cleared.
-func attachForeign(inv *DeviceInventory, byKey map[string][]ForeignProcess, trustedEmpty bool, runtime string) []ForeignProcess {
+// busyClean (issue #94): when the occupancy query ran against live GPU
+// tooling, a device with NO rows gets an explicit empty (non-nil)
+// ForeignPIDs slice - an authoritative CLEAN verdict the store can use to
+// clear a previously stale occupied mark AND re-stamp last_probe_at, so an
+// idle card on a busy host keeps fresh probe age instead of the mark
+// sticking until the whole host goes idle.
+//
+// The gate differs per runtime because card attribution differs:
+//
+//	cuda: --query-compute-apps attributes every row by gpu_uuid, an
+//	authoritative per-card handle. A card with no rows on a live query is
+//	provably idle even while a sibling card is busy, so CUDA passes
+//	busyClean=true (clear idle cards regardless of whether other cards hold
+//	processes).
+//
+//	rocm: --showpids' engine index has been observed pointing at the wrong
+//	card (a 31.5GB engine on card0 reported idx=1), so per-card "no rows"
+//	is NOT a clean verdict on a busy host. ROCm passes busyClean=false;
+//	only a fully-idle host (len(byKey)==0) gets the trusted-empty fill, and
+//	a busy host leaves unattributed cards nil = unknown.
+//
+// When the query could not run (nil map / error), devices keep nil =
+// unknown and stale marks are preserved instead of being falsely cleared.
+func attachForeign(inv *DeviceInventory, byKey map[string][]ForeignProcess, trustedEmpty bool, runtime string, busyClean bool) []ForeignProcess {
 	var host []ForeignProcess
 	for key, procs := range byKey {
 		attached := false
@@ -440,7 +456,26 @@ func attachForeign(inv *DeviceInventory, byKey map[string][]ForeignProcess, trus
 			host = append(host, procs...)
 		}
 	}
-	if trustedEmpty && len(byKey) == 0 {
+	// Trusted-clean fill. trustedEmpty means "the query actually ran and
+	// returned a verdict". A card with NO rows is marked clean (empty
+	// non-nil slice, re-stamps last_probe_at, clears a stale occupied
+	// mark) only when we can be sure no process is hiding on it:
+	//
+	//   len(byKey)==0            -> the host is fully idle (no attributed
+	//                               rows AND no catch-all) -> clean every
+	//                               governed card.
+	//   busyClean && no catch-all-> cuda only: per-card attribution is by
+	//                               authoritative gpu_uuid, so a card with
+	//                               no rows is genuinely idle even while a
+	//                               sibling card is busy. We still refuse to
+	//                               clean when a catch-all (unattributed)
+	//                               process exists, because it could be on
+	//                               any card we couldn't attribute.
+	//   rocm (busyClean=false)   -> per-card "no rows" is NOT a clean
+	//                               verdict on a busy host (engine index is
+	//                               unreliable), so only the fully-idle
+	//                               case above fills.
+	if trustedEmpty && (len(byKey) == 0 || (busyClean && len(byKey[ForeignCatchAllKey]) == 0)) {
 		for i := range inv.Devices {
 			// Only clear devices this query actually governs: an empty
 			// nvidia compute-apps output says nothing about rocm cards.
