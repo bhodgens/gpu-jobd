@@ -98,10 +98,11 @@ func staticMatch(d store.Device, j *store.Job) bool {
 //     cuda-only fleet) stays runtime_mismatch: fleet hardware changes
 //     over time, and runtime_mismatch already never blocks backfill.
 //     Only a runtime no probe could ever report ("metal") is static.
-//   - The tag universe includes HOST tags as well as device tags: host
-//     tags are the label source the dynamic hostTagsMatch gate reads, so
-//     ignoring them would misclassify satisfiable jobs. Widening the
-//     universe can only mark MORE jobs satisfiable, never fewer.
+//   - The tag universe includes HOST tags as well as device tags: the
+//     dynamic gate (hostDeviceTagsMatch) and this static filter both read
+//     the host+device union, so ignoring either side would misclassify
+//     satisfiable jobs. Widening the universe can only mark MORE jobs
+//     satisfiable, never fewer.
 func (f *fleet) staticUnsat(j *store.Job) (string, bool) {
 	if j.Req.GPUs <= 0 {
 		return "", false

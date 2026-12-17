@@ -510,22 +510,18 @@ func (f *fleet) placeable(d store.Device, j *store.Job) bool {
 	return f.jobUse[d.ExtID] < d.MaxConcurrent
 }
 
-// hostTagsMatch reports whether the host can satisfy the job's tag
-// requirements (union of host tags).
-func hostTagsMatch(h store.Host, want []string) bool {
-	for _, w := range want {
-		found := false
-		for _, t := range h.Tags {
-			if t == w {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
+// hostDeviceTagsMatch reports whether device d on host h satisfies the
+// job's tag requirements. The match universe is the union of the host's
+// labels and the device's labels (operator labels plus the probe-owned
+// arch:/runtime:/model: auto-tags): host tags are fleet-wide labels set at
+// registration, device labels are set via `jobd device config --tags`.
+// The dynamic admission gate matches on this union so it agrees with the
+// static (brief N) filter — which uses the same host+device universe.
+// Gating on host tags ALONE was the misadmission the watcher caught on
+// 2026-12-17: a free, tag-matching card was rejected at the host gate and
+// the job starved behind a no_fit refusal.
+func hostDeviceTagsMatch(h store.Host, d store.Device, want []string) bool {
+	return tagsSubset(want, unionTags(h.Tags, d.Tags))
 }
 
 // fitOutcome is the result of a placement search for one job.
@@ -597,11 +593,17 @@ func (f *fleet) fit(j *store.Job) fitOutcome {
 		if j.Req.HostPin != "" && j.Req.HostPin != h.Name {
 			continue
 		}
-		if !hostTagsMatch(h, j.Req.Tags) {
-			continue
-		}
 		var freeForJob []string
 		for _, d := range f.byHost[h.ID] {
+			// Tag gate on the host+device union (host labels are
+			// fleet-wide; device labels include the operator tags and
+			// the arch:/runtime:/model: auto-tags). A host whose labels
+			// alone miss the requirement is NOT skipped: a tag-matching
+			// card on that host is still a valid landing spot (the
+			// host-only gate starved the 2026-12-17 misadmission).
+			if !hostDeviceTagsMatch(h, d, j.Req.Tags) {
+				continue
+			}
 			vramOK := d.VRAMFreeMB == nil || *d.VRAMFreeMB >= j.Req.VRAMEachMB
 			if !vramOK {
 				continue

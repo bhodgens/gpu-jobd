@@ -90,10 +90,10 @@ func (s *Scheduler) fitRefusalDetail(f *fleet, j *store.Job, out fitOutcome, rea
 		if j.Req.HostPin != "" && j.Req.HostPin != h.Name {
 			continue
 		}
-		if !hostTagsMatch(h, j.Req.Tags) {
-			continue
-		}
 		for _, d := range f.byHost[h.ID] {
+			if !hostDeviceTagsMatch(h, d, j.Req.Tags) {
+				continue
+			}
 			free := int64(-1)
 			if d.VRAMFreeMB != nil {
 				free = *d.VRAMFreeMB
@@ -310,11 +310,13 @@ func (s *Scheduler) viableCandidate(f *fleet, j *store.Job, extID string) bool {
 		if j.Req.HostPin != "" && j.Req.HostPin != h.Name {
 			continue
 		}
-		if !hostTagsMatch(h, j.Req.Tags) {
-			continue
-		}
 		for _, d := range f.byHost[h.ID] {
 			if d.ExtID != extID || f.fenced[d.ExtID] {
+				continue
+			}
+			// Tag gate on the host+device union so a lease revocation is
+			// only plausible over a card the job can actually land on.
+			if !hostDeviceTagsMatch(h, d, j.Req.Tags) {
 				continue
 			}
 			// A card whose runtime/model/arch cannot satisfy the job
