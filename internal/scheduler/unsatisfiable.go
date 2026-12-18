@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"gpu-jobd/internal/store"
 )
@@ -77,6 +78,112 @@ func staticMatch(d store.Device, j *store.Job) bool {
 		return false
 	}
 	return true
+}
+
+// UsableVRAMCeiling answers, for a would-be submit, the most VRAM any
+// candidate card could ever hand the job (owner ruling 2026-12-17, issue
+// #7 companion): the usable IDLE free when the card is empty, or the
+// idle-equivalent free when it would run — current free plus the declared
+// VRAM of jobs already placed on it, which are released by the time a
+// queued job is admitted. That last term is what allows dual tenancy: a
+// shared card is never rejected merely because tenants are resident NOW.
+//
+// A card's ceiling is KNOWN only when the submit gate can bound it from
+// above: a fresh ok probe, no foreign occupancy (foreign VRAM is not
+// jobd-releasable and its exit is unknowable), and a non-nil free value.
+// Any other candidate card (stale probe, foreign, never probed) makes the
+// whole answer unknown — the gate must never reject on incomplete
+// information, mirroring staticUnsat's conservatism. Returns
+// (ceiling, bestExtID, known); known=false means "do not reject".
+func (s *Scheduler) UsableVRAMCeiling(req store.Requirements) (int64, string, bool) {
+	if req.GPUs <= 0 || req.VRAMEachMB <= 0 {
+		return 0, "", false
+	}
+	now := time.Now().Unix()
+	f, err := s.loadFleet(now)
+	if err != nil {
+		return 0, "", false
+	}
+	// Declared VRAM currently held by admitted/running placements per
+	// device: released VRAM the queued job could see when it starts.
+	demand := make(map[string]int64)
+	for _, state := range []string{"admitted", "running"} {
+		jobs, err := s.st.ListJobs(state, "")
+		if err != nil {
+			return 0, "", false
+		}
+		for _, j := range jobs {
+			for _, ext := range j.DeviceIDs {
+				demand[ext] += j.Req.VRAMEachMB
+			}
+		}
+	}
+	hostTags := make(map[int64][]string, len(f.allHosts))
+	for i := range f.allHosts {
+		hostTags[f.allHosts[i].ID] = f.allHosts[i].Tags
+	}
+	jj := &store.Job{Req: req}
+	type cardCeiling struct {
+		ceiling int64
+		ext     string
+	}
+	var ceilings []cardCeiling
+	for _, d := range f.allGpus {
+		if req.HostPin != "" {
+			pinned := false
+			for i := range f.allHosts {
+				if f.allHosts[i].ID == d.HostID && f.allHosts[i].Name == req.HostPin {
+					pinned = true
+					break
+				}
+			}
+			if !pinned {
+				continue
+			}
+		}
+		// Candidate filter: capability + tags only. NOT staticMatch:
+		// staticMatch caps vram at the card TOTAL, so a fleet-wide ask
+		// above every total (40000 on a 32768-max fleet — the incident's
+		// extreme case) would yield an empty pool and abstain exactly
+		// when rejecting is most correct.
+		if !capabilityMatch(d, jj) {
+			continue
+		}
+		if !tagsSubset(req.Tags, unionTags(d.Tags, hostTags[d.HostID])) {
+			continue
+		}
+		// Candidate: its ceiling must be knowable or the whole gate abstains.
+		if _, isForeign := f.foreign[d.ExtID]; isForeign {
+			return 0, "", false // releasable-by-scheduler ceiling unknowable
+		}
+		if !f.probeFresh(d) || d.VRAMFreeMB == nil {
+			return 0, "", false // no authoritative idle reading to bound the card
+		}
+		ceilings = append(ceilings, cardCeiling{
+			// free + released demand can never exceed the card total:
+			// clamp so a fixture (free==total with a resident tenant)
+			// cannot advertise phantom VRAM.
+			ceiling: min64(*d.VRAMFreeMB+demand[d.ExtID], d.VRAMTotalMB),
+			ext:     d.ExtID,
+		})
+	}
+	// A gpus=N job needs N cards; the binding ceiling is the Nth-largest
+	// per-card value. More cards requested than the (capable) pool holds
+	// is a different static problem the admission filter already names.
+	if len(ceilings) < req.GPUs || req.GPUs <= 0 {
+		return 0, "", false // empty/short pool: incomplete fleet view, not impossible
+	}
+	sort.Slice(ceilings, func(i, j int) bool { return ceilings[i].ceiling > ceilings[j].ceiling })
+	return ceilings[req.GPUs-1].ceiling, ceilings[req.GPUs-1].ext, true
+}
+
+// min64 clamps a ceiling to the card's known total; a nil total (never
+// probed) imposes no cap.
+func min64(v int64, cap *int64) int64 {
+	if cap != nil && *cap < v {
+		return *cap
+	}
+	return v
 }
 
 // idleObserved reports whether d's current free reading is an

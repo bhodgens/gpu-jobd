@@ -218,6 +218,94 @@ func TestIdleCardWithEnoughFreeStaysSatisfiable(t *testing.T) {
 	}
 }
 
+func TestUsableCeilingEmptyIdleCardBoundsAsk(t *testing.T) {
+	// Issue #7 gate: a 3060 idling at 11000 free (total 12288) caps the
+	// fleet ask at 11000 — a 12000 request (the four-wave incident spec)
+	// is known-impossible, the V100's 30000 is the emptiest candidate.
+	f := newIdleProbedFixture(t)
+	ceil, ext, known := f.sched.UsableVRAMCeiling(store.Requirements{GPUs: 1, VRAMEachMB: 12000})
+	if !known {
+		t.Fatal("ceiling unknown on a fully-probed idle fleet")
+	}
+	if ceil != 30000 || !strings.Contains(ext, "gpu0") {
+		t.Fatalf("ceiling = (%d, %q), want (30000, h1:gpu0)", ceil, ext)
+	}
+	// Capability-pinned to the short card, the binding ceiling is that
+	// card's idle free: 11000 < 12000 would reject.
+	ceil, ext, known = f.sched.UsableVRAMCeiling(store.Requirements{
+		GPUs: 1, VRAMEachMB: 12000, Model: "3060",
+	})
+	if !known || ceil != 11000 || !strings.Contains(ext, "gpu1") {
+		t.Fatalf("3060-pinned ceiling = (%d, %q, %v), want (11000, h1:gpu1, true)", ceil, ext, known)
+	}
+}
+
+func TestUsableCeilingDualTenancyCountsReleasableDemand(t *testing.T) {
+	// Owner ruling: the ceiling is what the card offers WHEN the job
+	// would run — a resident broker job's VRAM counts back. The V100
+	// carries a running tenant holding 29000MB: free drops to 1000, but
+	// the ceiling stays 30000 (1000 + released 29000), so a 26000 ask is
+	// NOT rejected even though the card is busy right now.
+	f := newIdleProbedFixture(t)
+	tenant := f.submit(t, jobSpec{gpus: 1, vramEachMB: 29000, estS: iptr(3600)})
+	f.runToRunning(t, tenant, nowUnix())
+	// Simulate the tenant's drawdown on the probe reading of gpu0.
+	devs, err := f.st.ListDevices()
+	if err != nil {
+		t.Fatalf("ListDevices: %v", err)
+	}
+	for _, d := range devs {
+		if strings.HasSuffix(d.ExtID, "gpu0") {
+			used := int64(1000)
+			if err := f.st.SetDeviceProbe(d.ExtID, &used, "", nowUnix()); err != nil {
+				t.Fatalf("SetDeviceProbe: %v", err)
+			}
+		}
+	}
+	ceil, _, known := f.sched.UsableVRAMCeiling(store.Requirements{
+		GPUs: 1, VRAMEachMB: 26000, Model: "v100",
+	})
+	if !known || ceil != 30000 {
+		t.Fatalf("dual-tenancy ceiling = (%d, %v), want (30000, true): resident demand must count back", ceil, known)
+	}
+}
+
+func TestUsableCeilingAbstainsOnForeign(t *testing.T) {
+	// Unknown never rejects: a foreign-occupied candidate card exits
+	// outside jobd's control (its release is unknowable), so the gate
+	// abstains even when the reading looks hopeless.
+	f := newIdleProbedFixture(t)
+	f.tp.SetProbe("h1", transport.DeviceInventory{
+		Devices: []transport.DeviceReport{
+			{Key: "gpu0", Model: "V100", Runtime: "cuda",
+				VRAMTotalMB: iptr(32768), VRAMFreeMB: iptr(2000),
+				ForeignPIDs: []transport.ForeignProcess{{PID: 99, Name: "vllm", VRAMMB: 30000}}},
+			{Key: "gpu1", Model: "RTX 3060", Runtime: "cuda",
+				VRAMTotalMB: iptr(12288), VRAMFreeMB: iptr(11000),
+				ForeignPIDs: []transport.ForeignProcess{}},
+		},
+	}, nil)
+	if err := f.sched.RegisterHost(store.Host{
+		Name: "h1", SSHTarget: "agent@h1", SSHPort: 22,
+		ProbeIntervalS: 60, State: "up",
+	}); err != nil {
+		t.Fatalf("re-register h1: %v", err)
+	}
+	if _, _, known := f.sched.UsableVRAMCeiling(store.Requirements{GPUs: 1, VRAMEachMB: 26000}); known {
+		t.Fatal("ceiling known while a candidate card is foreign-occupied")
+	}
+}
+
+func TestUsableCeilingAbstainsWithoutGpuDemand(t *testing.T) {
+	f := newIdleProbedFixture(t)
+	if _, _, known := f.sched.UsableVRAMCeiling(store.Requirements{GPUs: 0}); known {
+		t.Fatal("ceiling known for a cpu-only job")
+	}
+	if _, _, known := f.sched.UsableVRAMCeiling(store.Requirements{GPUs: 1, VRAMEachMB: 0}); known {
+		t.Fatal("ceiling known for a demand with no vram bound")
+	}
+}
+
 func TestIdleCeilingYieldsWhenProbeUnknown(t *testing.T) {
 	// Fail-safe guard: with the STOCK fixture the occupancy verdict is
 	// nil (never probed => unknown), so a fresh idle reading does not

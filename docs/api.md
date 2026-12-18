@@ -155,8 +155,19 @@ decoded to zero requirements and admitted unleased):
   A path the broker cannot see (e.g. a borg-pinned model) is a WARN only —
   the job is still created and the findings ride on it as a
   `store_decision {action: 'lint', findings: [...]}` event; the lint never
-  false-blocks and never touches ssh/network. Device capacity is NOT
-  consulted here — that stays the scheduler's job.
+  false-blocks and never touches ssh/network.
+- **Pre-flight usable-idle-free gate (issue #7):** a GPU submit whose
+  `vram_each_mb` exceeds the best usable idle free across its candidate
+  cards (capability + tag match, host_pin respected) is rejected with a
+  **400** quoting the ceiling. A card's usable ceiling = its fresh probe's
+  idle free PLUS the declared VRAM of jobs currently placed on it (released
+  by the time this job admits — dual tenancy stays legal), clamped to the
+  card total. For `gpus: N` the binding ceiling is the Nth-largest per-card
+  value. The gate ABSTAINS (never rejects) when information is incomplete:
+  a candidate card with a foreign occupancy verdict, a stale/never-probed
+  card, a missing pool, or a non-GPU demand all pass through to the
+  scheduler (which classifies the hard case as `unsatisfiable` per the
+  issue #6 idle-ceiling rule).
 - **`lint_override` (body field, default false)** is the deliberate
   bypass of a CRITICAL lint finding: validation-only — never stored,
   never echoed in the job view (the lint event is still recorded).
@@ -168,8 +179,8 @@ staleness threshold, or marked `stale` after a failed probe) gets reason
 stale occupancy data refuses fail-safe rather than silently inheriting a
 `foreign_work` block forever.
 
-CLI: `jobd submit --gpus 1 --vram 16g --runtime cuda --model v100 --arch sm_70 --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy block --fit-margin 2g --notify https://... --no-cleanup-orphans -- bash -lc '...'` (or `--cpu-only` to deliberately submit an unconstrained job to a non-cpu queue, `--lint-override` to accept a CRITICAL model-size lint)
-MCP: `job_submit` (args `cleanup_orphans` (default true), `foreign_policy` (default fit), `fit_margin_mb`, `notify_url` (fleet default + `none`), `cpu_only` (zero-req bypass, validation-only), `lint_override` (model-size lint bypass, validation-only))
+CLI: `jobd submit --gpus 1 --vram 16g --runtime cuda --model v100 --arch sm_70 --est 45m --deadline 2h --stall-after 15m --allow-foreign --foreign-policy block --fit-margin 2g --notify https://... --no-cleanup-orphans -- bash -lc '...'` (or `--cpu-only` to deliberately submit an unconstrained job to a non-cpu queue, `--lint-override` to accept a CRITICAL submit lint)
+MCP: `job_submit` (args `cleanup_orphans` (default true), `foreign_policy` (default fit), `fit_margin_mb`, `notify_url` (fleet default + `none`), `cpu_only` (zero-req bypass, validation-only), `lint_override` (submit-lint bypass, validation-only))
 
 ### status / list
     GET /v1/jobs/{id}         # full record incl. events

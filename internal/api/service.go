@@ -304,6 +304,22 @@ func (s *Service) SubmitJob(req SubmitRequest) (JobView, bool, error) {
 	if findings.HasCritical() && !req.LintOverride {
 		return JobView{}, false, fmt.Errorf("submit lint: %s", strings.Join(findings.Messages(lint.LevelCritical), "; "))
 	}
+	// Pre-flight usable-idle-free gate (issue #7, owner ruling
+	// 2026-12-17): reject at submit time a vram_each_mb above the best
+	// ceiling any candidate card could ever offer. Ceiling = the card's
+	// observed idle free when empty, plus the declared VRAM of jobs
+	// already placed on it (released by the time this job is admitted),
+	// so dual-tenancy sharing stays legal. Unknown never rejects: stale
+	// probe, foreign-occupied candidate cards, empty pools, and
+	// non-GPU jobs all pass through to the scheduler. lint_override is
+	// the documented bypass for the whole submit-lint family.
+	if !req.LintOverride && s.Sched != nil {
+		if ceiling, bestExt, known := s.Sched.UsableVRAMCeiling(req.Requirements); known && req.Requirements.VRAMEachMB > ceiling {
+			return JobView{}, false, fmt.Errorf(
+				"submit lint: vram_each_mb=%d exceeds what the fleet can ever offer: emptiest candidate %s has %dMB usable idle free (current free + VRAM released by running placements); lower --vram to <= %d or target a bigger card (model/arch/runtime); lint_override:true bypasses",
+				req.Requirements.VRAMEachMB, bestExt, ceiling, ceiling)
+		}
+	}
 	now := time.Now().UTC().Unix()
 	job := store.Job{
 		IdempotencyKey: req.IdempotencyKey,

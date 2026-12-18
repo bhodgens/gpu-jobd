@@ -408,7 +408,7 @@ func cmdSubmit(argv []string) int {
 	cleanupOrphans := fs.Bool("cleanup-orphans", false, "legacy no-op: orphan cleanup is now ON by default (broker TERM then KILL (after grace) the job's process group after exit); kept for compatibility, use --no-cleanup-orphans to disable")
 	noCleanupOrphans := fs.Bool("no-cleanup-orphans", false, "disable the default post-exit process-group cleanup for this job")
 	cpuOnly := fs.Bool("cpu-only", false, "deliberately submit an unconstrained job (zero requirements) to a non-cpu queue; validation-only bypass, not stored on the job")
-	lintOverride := fs.Bool("lint-override", false, "accept the submit despite a CRITICAL model-size lint finding (model file larger than --vram); validation-only, not stored on the job")
+	lintOverride := fs.Bool("lint-override", false, "accept the submit despite a CRITICAL submit lint (model file larger than --vram, or vram_each_mb above every candidate card's usable idle free); validation-only, not stored on the job")
 	cmd, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse
