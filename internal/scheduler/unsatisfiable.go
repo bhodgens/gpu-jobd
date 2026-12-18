@@ -79,6 +79,23 @@ func staticMatch(d store.Device, j *store.Job) bool {
 	return true
 }
 
+// idleObserved reports whether d's current free reading is an
+// authoritative IDLE ceiling: a fresh ok probe seeing no broker placement,
+// no foreign compute, no lease, and no fence. An idle card can never hand
+// a job more free VRAM than the reading shows — firmware/driver
+// reservations keep idle free permanently below total (issue #6: a 12288MB
+// card idles at ~11898MB free, so a 12000MB demand passes the total-based
+// staticMatch yet can NEVER pass the live-free dynamic fit). Every other
+// card's future free is unknown (occupancy is removable), so it must stay
+// a plain staticMatch candidate.
+func (f *fleet) idleObserved(d store.Device) bool {
+	if _, isForeign := f.foreign[d.ExtID]; isForeign {
+		return false
+	}
+	return f.jobUse[d.ExtID] == 0 && !f.lease[d.ExtID] &&
+		!f.fenced[d.ExtID] && !d.Fenced && f.probeFresh(d)
+}
+
 // staticUnsat classifies job j against the registry-wide static view.
 // It returns (detail, true) when NO device in the fleet could ever match
 // the job — the caller refuses with reason "unsatisfiable" and keeps the
@@ -139,7 +156,14 @@ func (f *fleet) staticUnsat(j *store.Job) (string, bool) {
 	}
 
 	// Count static candidates, tags widened with the host's labels.
-	candidates, labelOnly := 0, 0
+	// A device that passes staticMatch but is OBSERVED IDLE with a fresh
+	// probe reading whose free is below the demand is counted as
+	// idle-short, not as a candidate: an idle card's free is its
+	// permanent ceiling (issue #6), so the dynamic live-free fit can never
+	// pass on it either. Busy/foreign/leased/stale cards keep candidate
+	// status — their occupancy is removable and their future free unknown.
+	candidates, labelOnly, idleShort := 0, 0, 0
+	idleBest, idleBestExt := int64(-1), ""
 	for _, d := range pool {
 		tags := unionTags(d.Tags, hostTags[d.HostID])
 		if !tagsSubset(j.Req.Tags, tags) {
@@ -147,6 +171,14 @@ func (f *fleet) staticUnsat(j *store.Job) (string, bool) {
 		}
 		labelOnly++ // passes tags; may still fail runtime/vram statically
 		if staticMatch(d, j) {
+			if j.Req.VRAMEachMB > 0 && f.idleObserved(d) &&
+				d.VRAMFreeMB != nil && *d.VRAMFreeMB < j.Req.VRAMEachMB {
+				idleShort++
+				if *d.VRAMFreeMB > idleBest {
+					idleBest, idleBestExt = *d.VRAMFreeMB, d.ExtID
+				}
+				continue
+			}
 			candidates++
 		}
 	}
@@ -235,6 +267,20 @@ func (f *fleet) staticUnsat(j *store.Job) (string, bool) {
 				"vram_each_mb=%d exceeds every card total (largest %s %dMB)",
 				j.Req.VRAMEachMB, largestExt, largest))
 		}
+	}
+	// Idle-ceiling (issue #6): a card passes the total-based filter but a
+	// fresh IDLE probe shows free < demand. Idle free is that card's
+	// permanent VRAM ceiling, so the dynamic live-free fit can never pass
+	// there either. Reached only when candidates == 0, i.e. every tag/
+	// model/runtime-capable card in the pool is idle-short.
+	if idleShort > 0 {
+		plural := ""
+		if idleShort > 1 {
+			plural = "s"
+		}
+		offenders = append(offenders, fmt.Sprintf(
+			"vram_each_mb=%d exceeds the observed idle free of every otherwise-matching card%s (emptiest idle %s shows only %dMB free)",
+			j.Req.VRAMEachMB, plural, idleBestExt, idleBest))
 	}
 	// A valid runtime absent from every device is NOT static (hardware
 	// changes; runtime_mismatch owns that refusal and never blocks

@@ -129,6 +129,138 @@ func TestUnsatisfiableVramAboveEveryCard(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------- idle ceiling (issue #6)
+
+// newIdleProbedFixture is the standard two-card fleet with an
+// authoritative CLEAN occupancy verdict per device (ForeignPIDs set to an
+// explicit empty slice), which is what makes RegisterHost stamp
+// device.last_probe_at — the idle-ceiling arm requires a FRESH probe, and
+// the stock fixture leaves the stamp NULL (nil verdict = unknown).
+// Admission ticks must therefore run on wall-clock nowUnix(), the same
+// convention as the issue94 freshness suite.
+func newIdleProbedFixture(t *testing.T) *fixture {
+	t.Helper()
+	inv := transport.DeviceInventory{
+		Devices: []transport.DeviceReport{
+			{Key: "gpu0", Model: "V100", Runtime: "cuda",
+				VRAMTotalMB: iptr(32768), VRAMFreeMB: iptr(30000),
+				ForeignPIDs: []transport.ForeignProcess{}},
+			{Key: "gpu1", Model: "RTX 3060", Runtime: "cuda",
+				VRAMTotalMB: iptr(12288), VRAMFreeMB: iptr(11000),
+				ForeignPIDs: []transport.ForeignProcess{}},
+		},
+		CPUCores:   16,
+		MemTotalMB: 64 * 1024,
+	}
+	return newFixtureWith(t, inv)
+}
+
+func TestUnsatisfiableIdleCeilingHeadFlowsAround(t *testing.T) {
+	// Issue #6 incident shape: a demand above the idle card's FREE but
+	// below its TOTAL passes the total-based filter (12000 <= 12288) yet
+	// can never pass the live-free fit — the 3060 idles at 11000MB free
+	// with the driver reservation. Pinned by tag to that card, the head
+	// must classify unsatisfiable and the V100 tail must flow around it
+	// in the same tick.
+	f := newIdleProbedFixture(t)
+	head := submitReq(t, f, store.Requirements{
+		GPUs: 1, VRAMEachMB: 12000, Tags: []string{"model:3060"},
+	}, iptr(3600))
+	tail := submitReq(t, f, store.Requirements{
+		GPUs: 1, VRAMEachMB: 29000, Tags: []string{"model:v100"},
+	}, iptr(36000))
+
+	admitted := f.admit(t, nowUnix())
+	if admitted[head] {
+		t.Fatal("idle-short head admitted onto a card with less free than demanded")
+	}
+	if !admitted[tail] {
+		w, _ := f.sched.WhyNotScheduled(tail)
+		d, _ := f.sched.WhyDetail(tail)
+		t.Fatalf("tail %d not admitted (why %q / %s): an idle-ceiling head must not starve the tier",
+			tail, w, d)
+	}
+	if got := f.why(t, head); got != "unsatisfiable" {
+		d, _ := f.sched.WhyDetail(head)
+		t.Fatalf("head why = %q, want unsatisfiable (%s)", got, d)
+	}
+	detail, _ := f.sched.WhyDetail(head)
+	if !strings.Contains(detail, "vram_each_mb=12000") ||
+		!strings.Contains(detail, "idle") {
+		t.Fatalf("head detail = %q, want the idle-ceiling vram framing", detail)
+	}
+	// Stable framing shared with the other static refusals.
+	if !strings.Contains(detail, "no device in the fleet can ever match (static filter)") {
+		t.Fatalf("head detail = %q, want static-filter framing", detail)
+	}
+}
+
+func TestIdleCardWithEnoughFreeStaysSatisfiable(t *testing.T) {
+	// Precision guards for the new arm: demand UNDER the idle free
+	// (10500 <= 11000) must still admit on the pinned card, and an
+	// unpinned 12000MB demand must admit on the idle V100 rather than
+	// being swept into the idle-ceiling refusal for the 3060.
+	f := newIdleProbedFixture(t)
+	ok := submitReq(t, f, store.Requirements{
+		GPUs: 1, VRAMEachMB: 10500, Tags: []string{"model:3060"},
+	}, iptr(3600))
+	if !f.admit(t, nowUnix())[ok] {
+		d, _ := f.sched.WhyDetail(ok)
+		t.Fatalf("10500MB job on an idle 11000MB-free card refused: %s", d)
+	}
+
+	f2 := newIdleProbedFixture(t)
+	unpinned := submitReq(t, f2, store.Requirements{GPUs: 1, VRAMEachMB: 12000}, nil)
+	if !f2.admit(t, nowUnix())[unpinned] {
+		w, _ := f2.sched.WhyNotScheduled(unpinned)
+		d, _ := f2.sched.WhyDetail(unpinned)
+		t.Fatalf("unpinned 12000MB job not admitted (why %q / %s) although the idle V100 has 30000MB free", w, d)
+	}
+}
+
+func TestIdleCeilingYieldsWhenProbeUnknown(t *testing.T) {
+	// Fail-safe guard: with the STOCK fixture the occupancy verdict is
+	// nil (never probed => unknown), so a fresh idle reading does not
+	// exist and the ceiling must NOT fire: the 12000MB 3060-pinned job
+	// keeps the historical transient no_fit behavior.
+	f := newFixture(t)
+	id := submitReq(t, f, store.Requirements{
+		GPUs: 1, VRAMEachMB: 12000, Tags: []string{"model:3060"},
+	}, iptr(3600))
+	if f.admit(t, baseNow)[id] {
+		t.Fatal("job admitted onto a card with less free than demanded")
+	}
+	if got := f.why(t, id); got == "unsatisfiable" {
+		t.Fatalf("idle-ceiling fired on a device with a NULL probe stamp")
+	}
+}
+
+func TestIdleCeilingYieldsWhenCardOccupied(t *testing.T) {
+	// The ceiling applies only to a card OBSERVED idle. While a job sits
+	// on the matching card its future free is unknown (occupancy is
+	// removable), so the head keeps the transient no_fit behavior.
+	inv := transport.DeviceInventory{
+		Devices: []transport.DeviceReport{
+			{Key: "gpu1", Model: "RTX 3060", Runtime: "cuda",
+				VRAMTotalMB: iptr(12288), VRAMFreeMB: iptr(11000),
+				ForeignPIDs: []transport.ForeignProcess{}},
+		},
+	}
+	f := newFixtureWith(t, inv)
+	blocker := f.submit(t, jobSpec{gpus: 1, vramEachMB: 5000, estS: iptr(3600)})
+	f.runToRunning(t, blocker, nowUnix()) // occupies the only 3060 row
+
+	head := submitReq(t, f, store.Requirements{
+		GPUs: 1, VRAMEachMB: 12000, Tags: []string{"model:3060"},
+	}, iptr(3600))
+	if f.admit(t, nowUnix())[head] {
+		t.Fatal("head admitted onto the busy card")
+	}
+	if got := f.why(t, head); got == "unsatisfiable" {
+		t.Fatalf("idle-ceiling fired while the matching card carries a running job")
+	}
+}
+
 func TestUnsatisfiableUnknownRuntime(t *testing.T) {
 	// "metal" is not a runtime any probe can ever report (cuda|rocm|none).
 	f := newFixture(t)

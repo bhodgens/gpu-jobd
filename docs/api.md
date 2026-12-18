@@ -278,7 +278,11 @@ job's `requirements.model` / `requirements.arch` capability filter, e.g.
 never a backfill blocker.
 `unsatisfiable` (brief N) means the job's requirements can never match ANY
 device in the fleet under the occupancy-free static filter (device kind,
-runtime, model substring, derived arch, tag labels, vram_each vs card TOTAL) — the incident shape was
+runtime, model substring, derived arch, tag labels, vram_each vs card TOTAL,
+and the issue #6 idle-ceiling rule: vram_each above the observed IDLE free of
+every otherwise-matching card — an idle card's free reading is its permanent
+ceiling, driver reservations keep idle free below total, e.g. a 12288MB card
+idling at 11898MB) — the incident shape was
 `requirements.tags: ["cuda"]` when no device/host label contains it, e.g.
 `needs 1 gpu(s) with 10000MB each: no device in the fleet can ever match (static filter): tags="cuda" unmatched (known device tags: [none]; known host tags: [none]; runtimes: [cuda])`.
 Like `foreign_work`/`probe_stale`, neither a `foreign_fit` nor a

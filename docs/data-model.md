@@ -183,7 +183,12 @@ read the same route.
   architecture (brief O — an arch no card in the registry could ever match
   names `arch=...` as the offender and flows around like a tag), every
   required tag present in a device/host label, `vram_each_mb` <= some card
-  total). If no device could EVER match — the incident shape was
+  total, and the issue #6 idle-ceiling rule: a card with a FRESH probe
+  showing no occupancy (no job, no foreign pid, no lease, no fence) has an
+  authoritative idle-free ceiling, so `vram_each_mb` above the idle free of
+  EVERY otherwise-matching card is also static (driver/firmware reservations
+  keep idle free below total forever; incident: 12000MB demand on a 12288MB
+  card idling at ~11898MB free starved the tier for hours). If no device could EVER match — the incident shape was
   `tags: ["cuda"]`, since tags are operator labels and probes never set
   them — the job refuses with the distinct stable reason `unsatisfiable`
   naming the offending dimension, and like a fenced head it registers NO
