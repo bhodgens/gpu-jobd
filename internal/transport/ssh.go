@@ -156,8 +156,29 @@ func (s *SSH) run(ctx context.Context, h HostRef, cmd string) (string, error) {
 	var out, errOut bytes.Buffer
 	sess.Stdout = &out
 	sess.Stderr = &errOut
-	if err := sess.Run(cmd); err != nil {
-		return out.String(), fmt.Errorf("transport: ssh %s: %w (%s)", h.SSHTarget, err, strings.TrimSpace(errOut.String()))
+	// Issue #9 belt: honor the caller's context. Start+Wait in a goroutine
+	// so ctx expiry (the ServeLoop's 90s per-host probe budget) closes the
+	// session instead of holding the per-host lock forever on a wedged
+	// channel. The in-session `timeout 15` GPU-tool guard remains the
+	// primary bound; this covers TCP-level and sshd-level stalls.
+	if err := sess.Start(cmd); err != nil {
+		return "", fmt.Errorf("transport: ssh start %s: %w (%s)", h.SSHTarget, err, strings.TrimSpace(errOut.String()))
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- sess.Wait() }()
+	var werr error
+	select {
+	case werr = <-waited:
+	case <-ctx.Done():
+		_ = sess.Close() // unblocks Wait
+		werr = <-waited
+		if werr != nil {
+			return out.String(), fmt.Errorf("transport: ssh %s: %w (%s)", h.SSHTarget, ctx.Err(), strings.TrimSpace(errOut.String()))
+		}
+		return out.String(), fmt.Errorf("transport: ssh %s: %w", h.SSHTarget, ctx.Err())
+	}
+	if werr != nil {
+		return out.String(), fmt.Errorf("transport: ssh %s: %w (%s)", h.SSHTarget, werr, strings.TrimSpace(errOut.String()))
 	}
 	return out.String(), nil
 }
@@ -303,15 +324,23 @@ func (s *SSH) Probe(ctx context.Context, h HostRef) (DeviceInventory, error) {
 	// explicit section markers so the aggregation can split the output
 	// reliably. GPU tooling is optional per host: `2>/dev/null || true`
 	// keeps the command exit status clean when a tool is absent.
-	cmd := `echo ===CUDA===; nvidia-smi --query-gpu=index,name,memory.total,memory.free,gpu_uuid --format=csv,noheader,nounits 2>/dev/null || true; ` +
-		`echo ===CUDA_APPS===; nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true; ` +
-		`echo ===ROCM===; rocm-smi --showmeminfo vram --json 2>/dev/null || true; rocm-smi --showproductname --json 2>/dev/null || true; ` +
-		`echo ===ROCM_PIDS===; rocm-smi --showpids --json 2>/dev/null || true; ` +
-		`echo ===SYSCTL===; ` +
-		`echo "hw.ncpu: $(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"; ` +
-		`echo "hw.memsize: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)000"; ` +
-		`echo "hw.meminfo.memtotal_kb: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)"; ` +
-		`echo "load.load1: $(cat /proc/loadavg 2>/dev/null | cut -d' ' -f1 || sysctl -n vm.loadavg 2>/dev/null | tr -dc '0-9.')"`
+	//
+	// Issue #9 (borg, live-verified 2026-12-19): `rocm-smi --showpids`
+	// can HANG indefinitely under sustained GPU load (KFD stall). A hung
+	// tool froze the whole probe session — the per-host session mutex
+	// held, the sequential ServeLoop probe tick starved, and the device
+	// rows kept 10h-old stamps. Every GPU tool query therefore runs under
+	// a bounded `timeout`: a hang degrades to that section's timeout
+	// SENTINEL (issue #9 round 2: a bare `|| true` on a killed query would
+	// emit an EMPTY section, which the tri-state parser reads as an
+	// authoritative CLEAN verdict — turning a hung tool into a false
+	// "card idle" mark, the exact #94-class wedge). The sentinel maps to
+	// nil = unknown downstream, preserving the stale mark. `tmo` is a sh
+	// shim because macOS hosts (gala) lack coreutils timeout; there it
+	// falls through to a bare call (no GPU tools on those hosts anyway —
+	// the queries exit instantly with command-not-found either way).
+	// Built by probeCommand() so the guard shape is directly testable.
+	cmd := probeCommand()
 	out, err := s.run(ctx, h, cmd)
 	if err != nil {
 		return DeviceInventory{}, fmt.Errorf("transport: probe %s: %w", h.SSHTarget, err)
@@ -324,6 +353,26 @@ func (s *SSH) Probe(ctx context.Context, h HostRef) (DeviceInventory, error) {
 	return inv, nil
 }
 
+// probeCommand builds the marker-delimited GPU + occupancy + CPU + mem
+// probe query run in one ssh session. Every GPU-tool invocation is wrapped
+// in the `tmo 15` shim (coreutils `timeout` when present, bare call when
+// not) so a hung nvidia-smi/rocm-smi (issue #9: rocm-smi --showpids froze
+// the whole session under sustained iGPU load) degrades to empty section
+// output rather than stalling the probe tick and the per-host session lock.
+// Exported for the issue #9 gate test (see probe_command_test.go).
+func probeCommand() string {
+	return `tmo(){ if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi; }; ` +
+		`echo ===CUDA===; tmo 15 nvidia-smi --query-gpu=index,name,memory.total,memory.free,gpu_uuid --format=csv,noheader,nounits 2>/dev/null || { [ $? -eq 124 ] && echo '` + probeTimeoutSentinel + `'; true; }; ` +
+		`echo ===CUDA_APPS===; tmo 15 nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || { [ $? -eq 124 ] && echo '` + probeTimeoutSentinel + `'; true; }; ` +
+		`echo ===ROCM===; tmo 15 rocm-smi --showmeminfo vram --json 2>/dev/null || { [ $? -eq 124 ] && echo '` + probeTimeoutSentinel + `'; true; }; tmo 15 rocm-smi --showproductname --json 2>/dev/null || { [ $? -eq 124 ] && echo '` + probeTimeoutSentinel + `'; true; }; ` +
+		`echo ===ROCM_PIDS===; tmo 15 rocm-smi --showpids --json 2>/dev/null || { [ $? -eq 124 ] && echo '` + probeTimeoutSentinel + `'; true; }; ` +
+		`echo ===SYSCTL===; ` +
+		`echo "hw.ncpu: $(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)"; ` +
+		`echo "hw.memsize: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)000"; ` +
+		`echo "hw.meminfo.memtotal_kb: $(grep MemTotal /proc/meminfo 2>/dev/null | head -1 | tr -s " " | cut -d" " -f2)"; ` +
+		`echo "load.load1: $(cat /proc/loadavg 2>/dev/null | cut -d' ' -f1 || sysctl -n vm.loadavg 2>/dev/null | tr -dc '0-9.')"`
+}
+
 // probe section markers echoed by SSH.Probe.
 const (
 	secCUDA     = "===CUDA==="
@@ -332,6 +381,42 @@ const (
 	secRocmPIDs = "===ROCM_PIDS==="
 	secSysctl   = "===SYSCTL==="
 )
+
+// probeTimeoutSentinel is echoed in place of a GPU-tool query that the
+// probe's `timeout 15` killed (issue #9): it distinguishes "the tool hung"
+// from "the tool answered empty" (authoritative clean). Sections
+// containing only the sentinel are treated as absent -> nil/unknown
+// occupancy verdicts, so a hung rocm-smi can never clear a stale
+// occupied mark (the #94-class false-clean wedge).
+const probeTimeoutSentinel = "==PROBE_TIMEOUT=="
+
+// sectionTimedOut reports whether a parsed probe section is the timeout
+// sentinel (possibly with surrounding whitespace) rather than data.
+func sectionTimedOut(section string) bool {
+	return strings.TrimSpace(section) == probeTimeoutSentinel
+}
+
+// stripSentinel normalizes one probe section for parsing (issue #9): a
+// pure-sentinel section becomes absent (the query hung -> nil/unknown
+// verdict downstream); a mixed section (one query of several killed, the
+// others answered) has the sentinel line removed so the surviving data
+// still parses instead of poisoning the JSON stream.
+func stripSentinel(section string) string {
+	if sectionTimedOut(section) {
+		return ""
+	}
+	if !strings.Contains(section, probeTimeoutSentinel) {
+		return section
+	}
+	var kept []string
+	for _, line := range strings.Split(section, "\n") {
+		if strings.TrimSpace(line) == probeTimeoutSentinel {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
 
 // assembleInventory splits marker-delimited probe output into its
 // nvidia-smi CSV, nvidia compute-apps CSV, rocm-smi JSON, rocm --showpids
@@ -349,16 +434,21 @@ func assembleInventory(out string) (DeviceInventory, error) {
 	// used to attribute compute-apps rows to devices.
 	var uuidToKey map[string]string
 
-	if len(sections[secCUDA]) > 0 {
-		cuda, keyMap, err := ParseNvidiaSmiWithUUIDs([]byte(sections[secCUDA]))
+	cudaSec := stripSentinel(sections[secCUDA])
+	appsSec := stripSentinel(sections[secCUDAApps])
+	rocmSec := stripSentinel(sections[secROCM])
+	rocmPidsSec := stripSentinel(sections[secRocmPIDs])
+
+	if len(cudaSec) > 0 {
+		cuda, keyMap, err := ParseNvidiaSmiWithUUIDs([]byte(cudaSec))
 		if err != nil {
 			return DeviceInventory{}, err
 		}
 		uuidToKey = keyMap
 		inv.Devices = append(inv.Devices, cuda...)
 	}
-	if len(sections[secROCM]) > 0 {
-		rocm, err := ParseRocmSmiJSON([]byte(sections[secROCM]))
+	if len(rocmSec) > 0 {
+		rocm, err := ParseRocmSmiJSON([]byte(rocmSec))
 		if err != nil {
 			return DeviceInventory{}, err
 		}
@@ -375,7 +465,12 @@ func assembleInventory(out string) (DeviceInventory, error) {
 	// least one device: nvidia-smi listed cards but --query-compute-apps
 	// returned no rows, which means nothing is running, not "no data".
 	var unattributed []ForeignProcess
-	if apps, err := ParseNvidiaApps([]byte(sections[secCUDAApps]), uuidToKey); err == nil && uuidToKey != nil {
+	// The occupancy attach requires a REAL answer (issue #9 round 2): ONLY
+	// the timeout sentinel means "hung -> unknown". An empty section is
+	// still the authoritative CLEAN signal the #94 gate pins (nvidia
+	// compute-apps legitimately returns no rows when idle; rocm-smi
+	// --showpids legitimately prints empty).
+	if apps, err := ParseNvidiaApps([]byte(appsSec), uuidToKey); err == nil && uuidToKey != nil && !sectionTimedOut(sections[secCUDAApps]) {
 		// cuda: per-card clean is authoritative even on a busy host
 		// (gpu_uuid attribution), so busyClean=true.
 		unattributed = append(unattributed, attachForeign(&inv, apps, true, "cuda", true)...)
@@ -386,7 +481,7 @@ func assembleInventory(out string) (DeviceInventory, error) {
 			rocmProbed = true
 		}
 	}
-	if pids, err := ParseRocmPIDsJSON([]byte(sections[secRocmPIDs])); err == nil && rocmProbed {
+	if pids, err := ParseRocmPIDsJSON([]byte(rocmPidsSec)); err == nil && rocmProbed && !sectionTimedOut(sections[secRocmPIDs]) {
 		// pids may be a non-nil empty map: with rocmProbed that is an
 		// authoritative idle verdict, so attachForeign must still run
 		// (trustedEmpty) to hand every rocm device the explicit empty

@@ -27,7 +27,12 @@ nothing else.
 
 ### probe (inventory)
 
-Run every `probe_interval_s` (default 60s) per host, per runtime:
+Run every `probe_interval_s` (default 60s) per host, per runtime. Every
+GPU-tool query runs under a bounded `timeout 15` (issue #9: a hung
+`rocm-smi --showpids` froze the whole probe session on borg for 10h); a
+killed query echoes the `==PROBE_TIMEOUT==` sentinel for its section, which
+the aggregator maps to nil = UNKNOWN occupancy — never the authoritative
+clean an empty answer means:
 
     nvidia-smi --query-gpu=index,name,memory.total,memory.free \
       --format=csv,noheader,nounits

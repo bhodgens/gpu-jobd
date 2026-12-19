@@ -835,7 +835,16 @@ func (s *Service) ServeLoop(ctx context.Context) error {
 				if h.ProbeIntervalS <= 0 || h.State == "retired" {
 					continue
 				}
-				if err := s.Sched.RegisterHost(h); err != nil {
+				// Issue #9 belt: a network-level hang (dead TCP, ssh
+				// channel never closing) must not starve the sequential
+				// probe loop for the OTHER hosts. The transport-side
+				// `timeout 15` bounds hung GPU tools; this bounds the
+				// whole per-host probe. 90s exceeds any healthy probe
+				// (all sections are timeout-15-bounded + fast sysctl).
+				pctx, pcancel := context.WithTimeout(ctx, 90*time.Second)
+				err := s.Sched.RegisterHostCtx(pctx, h)
+				pcancel()
+				if err != nil {
 					fmt.Printf("api: ServeLoop: probe %s: %v\n", h.Name, err)
 				}
 			}

@@ -174,13 +174,20 @@ func (s *Scheduler) logEvent(e store.Event) {
 // upserts one gpu device per DeviceReport plus a cpu_pool device, and marks
 // the host up.
 func (s *Scheduler) RegisterHost(h store.Host) error {
+	return s.RegisterHostCtx(context.Background(), h)
+}
+
+// RegisterHostCtx is RegisterHost with a caller-supplied probe context
+// (issue #9): the ServeLoop bounds each per-host probe so a wedged ssh
+// channel on one host cannot starve the sequential loop for the others.
+func (s *Scheduler) RegisterHostCtx(ctx context.Context, h store.Host) error {
 	id, err := s.st.UpsertHost(h)
 	if err != nil {
 		return fmt.Errorf("scheduler: RegisterHost(%s): %w", h.Name, err)
 	}
 	now := time.Now().Unix()
 	ref := transport.HostRef{Name: h.Name, SSHTarget: h.SSHTarget, Port: h.SSHPort}
-	inv, err := s.tp.Probe(context.Background(), ref)
+	inv, err := s.tp.Probe(ctx, ref)
 	if err != nil {
 		_ = s.st.SetHostState(h.Name, "unreachable", now)
 		// Issue #94: the occupancy/VRAM data on this host's device rows is
