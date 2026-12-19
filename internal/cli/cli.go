@@ -139,6 +139,12 @@ func call(method, path string, body []byte, asJSON bool) ([]byte, int) {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	// Issue #8: transport identity for the broker audit log (the
+	// resolveActor chain adds the ":cli" suffix server-side).
+	req.Header.Set("X-Jobd-Transport", "cli")
+	if a := os.Getenv("JOBD_ACTOR"); a != "" {
+		req.Header.Set("X-Jobd-Default-Actor", a)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stdout, "jobd: cannot reach broker %s: %v\n", base, err)
@@ -792,7 +798,7 @@ func cmdLogs(argv []string) int {
 func cmdCancel(argv []string) int {
 	fs := newFlagSet("cancel")
 	jf := jsonFlag(fs)
-	actor := fs.String("actor", "", "actor recorded in the event log")
+	actor := fs.String("actor", "", "actor recorded in the event log (default: $JOBD_ACTOR when set)")
 	rest, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse
@@ -819,7 +825,7 @@ func cmdCancel(argv []string) int {
 func cmdBeat(argv []string) int {
 	fs := newFlagSet("beat")
 	jf := jsonFlag(fs)
-	actor := fs.String("actor", "", "actor recorded in the event log")
+	actor := fs.String("actor", "", "actor recorded in the event log (default: $JOBD_ACTOR when set)")
 	rest, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse
@@ -845,7 +851,7 @@ func cmdBeat(argv []string) int {
 func cmdMove(argv []string) int {
 	fs := newFlagSet("move")
 	jf := jsonFlag(fs)
-	actor := fs.String("actor", "", "actor recorded in the event log")
+	actor := fs.String("actor", "", "actor recorded in the event log (default: $JOBD_ACTOR when set)")
 	rest, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse
@@ -1233,7 +1239,7 @@ func cmdFence(argv []string) int {
 	jf := jsonFlag(fs)
 	reason := fs.String("reason", "", "why the devices are fenced")
 	until := fs.String("until", "", "expiry: HH:MM | RFC3339 | unix")
-	actor := fs.String("actor", "", "actor recorded in the event log")
+	actor := fs.String("actor", "", "actor recorded in the event log (default: $JOBD_ACTOR when set)")
 	devices, err := parseArgs(fs, argv)
 	if err != nil {
 		return exitUse

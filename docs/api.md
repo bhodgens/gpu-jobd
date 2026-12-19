@@ -366,5 +366,13 @@ state filter; device_config sets max_concurrent and tags.
 
 - All responses `--json`-able; CLI defaults to human tables.
 - Every mutating call takes an optional `actor` (agent session id) and it is
-  recorded in the event log.
+  recorded on the emitted events (issue #8: when the
+  request carries `X-Jobd-Transport` — set by the MCP client as `mcp`, by
+  the CLI as `cli` — or arrives through the web SPA proxy (login identity
+  stamped `X-Jobd-Web-User`), the event actor becomes
+  `<actor>:<transport>`; `X-Jobd-Default-Actor` (env `JOBD_ACTOR`) supplies
+  the name when the body carries none. Unmarked raw HTTP keeps the bare
+  actor verbatim. This makes parallel sessions sharing one broker distinguishable
+  in the audit log — label channel truthfully; the name is not provable
+  on the public /v1 surface).
 - Times: UTC in JSON; CLI renders local.

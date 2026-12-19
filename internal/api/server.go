@@ -126,6 +126,45 @@ func actorOf(r *http.Request) string {
 	return ""
 }
 
+// resolveActor composes the audit actor identity for a mutating request
+// (issue #8): the explicit body actor wins, and when the request arrives
+// on an IDENTIFIED transport the actor is suffixed as
+// "<actor>:<transport>" — parallel agent sessions all sending "hermes"
+// stay distinguishable from each other and from the web operator.
+// Transports: X-Jobd-Transport set by the MCP client ("mcp") or the CLI
+// ("cli"); the web SPA proxy stamps X-Jobd-Web-User with the login
+// username, which also supplies the actor name when the body carries
+// none. Requests with no transport marker keep the bare actor (raw curl
+// and the historical F11-pinned behavior).
+//
+// Labeling only — raw /v1 stays public and a caller can always name any
+// actor in the body or header; this makes the channel of an action
+// truthful, not the name provable.
+func resolveActor(r *http.Request, bodyActor string) string {
+	transport := ""
+	if webUser := r.Header.Get("X-Jobd-Web-User"); webUser != "" {
+		transport = "web"
+		if bodyActor == "" || bodyActor == "web-ui" {
+			bodyActor = webUser
+		}
+	} else if t := r.Header.Get("X-Jobd-Transport"); t != "" {
+		transport = t
+	}
+	if bodyActor == "" {
+		// Client-side session identity (CLI --actor unset, MCP env
+		// unset both arrive here as empty): prefer a declared default
+		// actor over the anonymous "api".
+		bodyActor = r.Header.Get("X-Jobd-Default-Actor")
+	}
+	if bodyActor == "" {
+		bodyActor = "api"
+	}
+	if transport == "" {
+		return bodyActor
+	}
+	return bodyActor + ":" + transport
+}
+
 // ---------------------------------------------------------------- jobs
 
 // requirementsBody mirrors store.Requirements with the snake_case JSON
@@ -323,7 +362,7 @@ func (s *Service) handleJobCancel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	actor := actorOf(r)
+	actor := resolveActor(r, actorOf(r))
 	if err := s.CancelJob(id, actor); err != nil {
 		fail(w, err)
 		return
@@ -336,7 +375,7 @@ func (s *Service) handleJobBeat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	actor := actorOf(r)
+	actor := resolveActor(r, actorOf(r))
 	if err := s.Beat(id, actor); err != nil {
 		fail(w, err)
 		return
@@ -357,7 +396,7 @@ func (s *Service) handleJobMove(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, "decode body: "+err.Error())
 		return
 	}
-	if err := s.Move(id, body.Position, body.Actor); err != nil {
+	if err := s.Move(id, body.Position, resolveActor(r, body.Actor)); err != nil {
 		fail(w, err)
 		return
 	}
@@ -536,7 +575,7 @@ func (s *Service) handleDeviceConfig(w http.ResponseWriter, r *http.Request) {
 	if body.MaxConcurrent != nil {
 		mc = *body.MaxConcurrent
 	}
-	if err := s.DeviceConfig(extID, mc, body.Tags, body.Actor); err != nil {
+	if err := s.DeviceConfig(extID, mc, body.Tags, resolveActor(r, body.Actor)); err != nil {
 		fail(w, err)
 		return
 	}
@@ -575,7 +614,8 @@ func (s *Service) handleLeaseRelease(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.ReleaseLease(id, "released"); err != nil {
+	actor := resolveActor(r, actorOf(r))
+	if err := s.ReleaseLease(id, "released", actor); err != nil {
 		fail(w, err)
 		return
 	}
@@ -587,7 +627,8 @@ func (s *Service) handleLeaseRenew(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.RenewLease(id); err != nil {
+	actor := resolveActor(r, actorOf(r))
+	if err := s.RenewLease(id, actor); err != nil {
 		fail(w, err)
 		return
 	}
@@ -640,7 +681,7 @@ func (s *Service) handleFenceSet(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, "decode body: "+err.Error())
 		return
 	}
-	id, err := s.SetFence(body.DeviceIDs, body.Reason, body.Actor, body.Until)
+	id, err := s.SetFence(body.DeviceIDs, body.Reason, resolveActor(r, body.Actor), body.Until)
 	if err != nil {
 		errJSON(w, http.StatusBadRequest, err.Error())
 		return
@@ -653,7 +694,7 @@ func (s *Service) handleFenceClear(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.ClearFence(id); err != nil {
+	if err := s.ClearFence(id, resolveActor(r, actorOf(r))); err != nil {
 		fail(w, err)
 		return
 	}

@@ -674,19 +674,39 @@ func (s *Service) AcquireLease(holder string, deviceIDs, tags []string, expiresI
 }
 
 // ReleaseLease transitions a held lease to the given terminal state
-// ("released"; the scheduler revokes with "revoked").
-func (s *Service) ReleaseLease(id int64, to string) error {
+// ("released"; the scheduler revokes with "revoked"). actor (issue #8)
+// labels the audit event; empty falls back to "api".
+func (s *Service) ReleaseLease(id int64, to, actor string) error {
 	if to == "" {
 		to = "released"
 	}
-	return s.St.ReleaseLease(id, to, time.Now().UTC().Unix())
+	if actor == "" {
+		actor = "api"
+	}
+	ts := time.Now().UTC().Unix()
+	if err := s.St.ReleaseLease(id, to, ts); err != nil {
+		return err
+	}
+	// Same-event-family rule as lease_renewed: the manual release rides
+	// the store_decision channel (the event CHECK enum has no
+	// lease_released), with action='lease_released' for grep-ability.
+	_ = s.St.AddEvent(store.Event{
+		Ts: ts, Actor: actor, Type: "store_decision",
+		EntityType: "lease", EntityID: id,
+		Detail: map[string]any{"action": "lease_released", "reason": to},
+	})
+	return nil
 }
 
 // RenewLease is the lease keepalive (brief T): it stamps
 // last_activity_at = now so the idle-expiry sweep (LeaseIdleS, default
 // 600 s) does not expire the hold, and records the lease_renewed audit
 // event. Leases without any renew/job/probe-usage evidence auto-expire.
-func (s *Service) RenewLease(id int64) error {
+// actor (issue #8) names the keepalive's caller on the event.
+func (s *Service) RenewLease(id int64, actor string) error {
+	if actor == "" {
+		actor = "api"
+	}
 	leases, err := s.St.ActiveLeases()
 	if err != nil {
 		return fmt.Errorf("api: RenewLease(%d): %w", id, err)
@@ -697,7 +717,7 @@ func (s *Service) RenewLease(id int64) error {
 				return fmt.Errorf("api: RenewLease(%d): touch: %w", id, err)
 			}
 			_ = s.St.AddEvent(store.Event{
-				Ts: time.Now().UTC().Unix(), Actor: "api", Type: "lease_renewed",
+				Ts: time.Now().UTC().Unix(), Actor: actor, Type: "lease_renewed",
 				EntityType: "lease", EntityID: id, Detail: map[string]any{"holder": l.Holder},
 			})
 			return nil
@@ -734,9 +754,24 @@ func (s *Service) SetFence(deviceIDs []string, reason, actor string, until *int6
 	return id, nil
 }
 
-// ClearFence lifts the fence with the given id (409-mapped when inactive).
-func (s *Service) ClearFence(id int64) error {
-	return s.St.ClearFence(id, time.Now().UTC().Unix())
+// ClearFence lifts the fence with the given id (409-mapped when
+// inactive). actor (issue #8): the store emits its historical
+// fence_cleared row (frozen contract); when a named caller clears, the
+// api layers a store_decision {action:'fence_cleared_by'} event carrying
+// the true actor + transport, so the audit names who pressed the button.
+func (s *Service) ClearFence(id int64, actor string) error {
+	ts := time.Now().UTC().Unix()
+	if err := s.St.ClearFence(id, ts); err != nil {
+		return err
+	}
+	if actor != "" && actor != "api" {
+		_ = s.St.AddEvent(store.Event{
+			Ts: ts, Actor: actor, Type: "store_decision",
+			EntityType: "fence", EntityID: id,
+			Detail: map[string]any{"action": "fence_cleared_by", "reason": "cleared"},
+		})
+	}
+	return nil
 }
 
 // Fences lists fence rows for the GET /v1/fences route. state "" returns

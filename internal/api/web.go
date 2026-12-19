@@ -75,16 +75,20 @@ func envDefault(key, def string) string {
 type webSessionStore struct {
 	mu  sync.Mutex
 	exp map[string]time.Time // token -> idle expiry deadline
+	usr map[string]string    // token -> login username (issue #8 actor stamp)
 }
 
 // newWebSessionStore returns an empty store.
 func newWebSessionStore() *webSessionStore {
-	return &webSessionStore{exp: make(map[string]time.Time)}
+	return &webSessionStore{
+		exp: make(map[string]time.Time),
+		usr: make(map[string]string),
+	}
 }
 
 // mint creates a fresh 32-hex token, registers it with a 12h idle TTL,
 // and opportunistically purges expired sessions.
-func (s *webSessionStore) mint() (string, error) {
+func (s *webSessionStore) mint(username string) (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
@@ -96,9 +100,11 @@ func (s *webSessionStore) mint() (string, error) {
 	for t, e := range s.exp {
 		if now.After(e) {
 			delete(s.exp, t)
+			delete(s.usr, t)
 		}
 	}
 	s.exp[token] = now.Add(sessionIdleTTL)
+	s.usr[token] = username
 	return token, nil
 }
 
@@ -117,10 +123,19 @@ func (s *webSessionStore) touch(token string) bool {
 	}
 	if now.After(e) {
 		delete(s.exp, token)
+		delete(s.usr, token)
 		return false
 	}
 	s.exp[token] = now.Add(sessionIdleTTL)
 	return true
+}
+
+// user returns the login username recorded for a live session token
+// (empty when unknown/expired).
+func (s *webSessionStore) user(token string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.usr[token]
 }
 
 // drop removes a session (logout).
@@ -128,6 +143,7 @@ func (s *webSessionStore) drop(token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.exp, token)
+	delete(s.usr, token)
 }
 
 // ---------------------------------------------------------------- handler
@@ -197,6 +213,12 @@ func (wh *webHandler) serveWeb(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	// Issue #8: stamp the authenticated login identity for the proxied
+	// /v1 handler (resolveActor reads it). Labeling only: raw /v1 stays
+	// public by design, and a direct caller can already name any actor
+	// in the body — this header makes SPA actions attributable to the
+	// logged-in operator without one.
+	r.Header.Set("X-Jobd-Web-User", wh.sessions.user(c.Value))
 	wh.proxy(w, r)
 }
 
@@ -232,7 +254,7 @@ func (wh *webHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
-	token, err := wh.sessions.mint()
+	token, err := wh.sessions.mint(body.User)
 	if err != nil {
 		errJSON(w, http.StatusInternalServerError, "session: "+err.Error())
 		return

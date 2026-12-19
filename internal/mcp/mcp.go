@@ -242,6 +242,17 @@ func (s *mcpServer) serve(ctx context.Context, in io.Reader, out io.Writer) erro
 // do performs one broker request and returns the raw JSON body. Non-2xx
 // replies come back as *toolError carrying the body.
 func (s *mcpServer) do(ctx context.Context, method, path string, query url.Values, body any) (json.RawMessage, error) {
+	// Issue #8: when this session carries an identity (env JOBD_ACTOR,
+	// set per Hermes profile/launch so parallel sessions differ) and the
+	// call body has no explicit actor, stamp it before marshaling. The
+	// transport header below adds the channel suffix server-side.
+	if a := os.Getenv("JOBD_ACTOR"); a != "" {
+		if m, ok := body.(map[string]any); ok {
+			if cur, _ := m["actor"].(string); cur == "" {
+				m["actor"] = a
+			}
+		}
+	}
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -261,6 +272,8 @@ func (s *mcpServer) do(ctx context.Context, method, path string, query url.Value
 	if s.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.token)
 	}
+	// Issue #8: transport identity for the broker audit log.
+	req.Header.Set("X-Jobd-Transport", "mcp")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
