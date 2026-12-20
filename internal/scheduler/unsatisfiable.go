@@ -153,11 +153,17 @@ func (s *Scheduler) UsableVRAMCeiling(req store.Requirements) (int64, string, bo
 			continue
 		}
 		// Candidate: its ceiling must be knowable or the whole gate abstains.
+		// The requirement is a KNOWN occupancy verdict on a fresh probe
+		// (issue #9/migration 009): with an UNKNOWN verdict (hung GPU tool)
+		// the free reading cannot yield a "when it would run" ceiling
+		// (released demand unknowable). Broker-placed jobs do NOT disqualify
+		// a card — their declared demand counts back (dual tenancy, below).
+		// Abstain on foreign / stale / unknown.
 		if _, isForeign := f.foreign[d.ExtID]; isForeign {
 			return 0, "", false // releasable-by-scheduler ceiling unknowable
 		}
-		if !f.probeFresh(d) || d.VRAMFreeMB == nil {
-			return 0, "", false // no authoritative idle reading to bound the card
+		if d.OccupancyUnknown || !f.probeFresh(d) || d.VRAMFreeMB == nil {
+			return 0, "", false // no authoritative reading to bound the card
 		}
 		ceilings = append(ceilings, cardCeiling{
 			// free + released demand can never exceed the card total:
@@ -195,9 +201,22 @@ func min64(v int64, cap *int64) int64 {
 // staticMatch yet can NEVER pass the live-free dynamic fit). Every other
 // card's future free is unknown (occupancy is removable), so it must stay
 // a plain staticMatch candidate.
+// idleObserved reports whether d's current free reading is an
+// authoritative IDLE ceiling: a fresh ok probe with a KNOWN occupancy
+// verdict (OccupancyUnknown false — issue #9/migration 009 tri-state) and
+// no broker placement, foreign compute, lease, or fence. An idle card can
+// never hand a job more free VRAM than the reading shows — firmware/driver
+// reservations keep idle free permanently below total (issue #6: a 12288MB
+// card idles at ~11898MB free, so a 12000MB demand passes the total-based
+// staticMatch yet can NEVER pass the live-free dynamic fit). Every other
+// card's future free is unknown (occupancy is removable), so it must stay
+// a plain staticMatch candidate.
 func (f *fleet) idleObserved(d store.Device) bool {
 	if _, isForeign := f.foreign[d.ExtID]; isForeign {
 		return false
+	}
+	if d.OccupancyUnknown {
+		return false // issue #9: hung tool -> verdict unknown, no idle ceiling
 	}
 	return f.jobUse[d.ExtID] == 0 && !f.lease[d.ExtID] &&
 		!f.fenced[d.ExtID] && !d.Fenced && f.probeFresh(d)

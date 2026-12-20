@@ -236,14 +236,24 @@ func (s *Scheduler) RegisterHostCtx(ctx context.Context, h store.Host) error {
 		if _, err := s.st.UpsertDevice(dev); err != nil {
 			return fmt.Errorf("scheduler: RegisterHost(%s): device %s: %w", h.Name, r.Key, err)
 		}
-		// Persist the fresh occupancy verdict explicitly: UpsertDevice
-		// never writes NULLs over config, but the probe result is the
-		// authority on foreign_occupied for this device (audit fix #4).
+		// Persist the probe outcome explicitly: UpsertDevice never writes
+		// NULLs over config, but the probe result is the authority on
+		// foreign_occupied for this device (audit fix #4).
 		// SetDeviceProbe additionally stamps device.last_probe_at=now and
 		// pulls the row back to state='ok' after a probe-failure stale
-		// mark (issue #94). Only when the occupancy query actually
-		// answered: on a silent (nil) verdict UpsertDevice preserves the
-		// stored summary and the probe age keeps ticking toward stale.
+		// mark (issue #94).
+		//
+		// Issue #9 follow-up: stamp on EVERY probe outcome, not only when
+		// the occupancy query answered. A nil verdict (GPU tool hung ->
+		// issue #9 sentinel) used to skip the stamp entirely, so a host
+		// with a permanently-hung --showpids kept day-old VRAM values
+		// while everything downstream believed "the probe is fresh" via
+		// the HOST stamp — the #7 submit ceiling abstained and impossible
+		// specs (1024MB on a 512MB iGPU, job 1026) sailed into the queue.
+		// Known verdict: stamp the fresh free reading. Unknown verdict:
+		// advance the age with vramFreeMB=nil (COALESCE keeps the last
+		// reading) so freshness is truthful and gates abstain on the
+		// OTHER axis they already check (nil verdict => not idleObserved).
 		if foreign != nil {
 			if err := s.st.MarkDeviceForeign(qualifiedExtID(h.Name, r.Key),
 				foreignOcc, pidSummary, now); err != nil {
@@ -251,6 +261,13 @@ func (s *Scheduler) RegisterHostCtx(ctx context.Context, h store.Host) error {
 			}
 			if err := s.st.SetDeviceProbe(qualifiedExtID(h.Name, r.Key),
 				vramFree, pidSummary, now); err != nil {
+				return fmt.Errorf("scheduler: RegisterHost(%s): probe stamp %s: %w", h.Name, r.Key, err)
+			}
+		} else {
+			// Unknown occupancy: age advances (truthful freshness), the
+			// stored VRAM/verdict stand, and occupancy_unknown=1 marks
+			// the tri-state for the admission gates.
+			if err := s.st.SetDeviceProbeUnknown(qualifiedExtID(h.Name, r.Key), now); err != nil {
 				return fmt.Errorf("scheduler: RegisterHost(%s): probe stamp %s: %w", h.Name, r.Key, err)
 			}
 		}

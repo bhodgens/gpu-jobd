@@ -173,8 +173,8 @@ func TestSchemaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query meta schema_version error = %v, want nil", err)
 	}
-	if version != "008" {
-		t.Fatalf("schema_version = %q, want %q", version, "008")
+	if version != "009" {
+		t.Fatalf("schema_version = %q, want %q", version, "009")
 	}
 
 	// The embedded migration list must exist and be ordered.
@@ -466,8 +466,12 @@ func TestSetDeviceProbe(t *testing.T) {
 					t.Fatalf("VRAMFreeMB = %v, want %d", d.VRAMFreeMB, *tt.vramFreeMB)
 				}
 			}
-			if d.LastSeenPidSummary != tt.pidSummary {
-				t.Fatalf("LastSeenPidSummary = %q, want %q", d.LastSeenPidSummary, tt.pidSummary)
+			// pidSummary is unused by SetDeviceProbe since the issue #9
+			// stamp change: the summary/verdict belongs to
+			// MarkDeviceForeign (unknown != saw-nothing). The stored
+			// summary is preserved untouched here.
+			if d.LastSeenPidSummary != "" {
+				t.Fatalf("LastSeenPidSummary = %q, want \"\" (SetDeviceProbe no longer writes summaries)", d.LastSeenPidSummary)
 			}
 		})
 	}

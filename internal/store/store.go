@@ -46,6 +46,7 @@ type Device struct {
 	State                                  string // ok|unknown|error|stale
 	LastSeenPidSummary                     string
 	ForeignOccupied                        bool   // probe saw foreign compute on this device
+	OccupancyUnknown                       bool   // newest probe could not answer occupancy (issue #9, migration 009); true => verdict nil = unknown
 	LastProbeAt                            *int64 // unix s UTC of last successful probe; NULL = never probed (migration 004)
 }
 
@@ -127,7 +128,8 @@ type Store interface {
 	SetHostLoad(name string, load1 float64, ts int64) error // latest probe load1; negative = absent (brief T, migration 008)
 	UpsertDevice(d Device) (int64, error)
 	ListDevices() ([]Device, error)
-	SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary string, ts int64) error
+	SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary string, ts int64) error  // pidSummary unused since issue #9 (verdicts ride MarkDeviceForeign); clears occupancy_unknown
+	SetDeviceProbeUnknown(extID string, ts int64) error // issue #9: age advances, verdict unknown (occupancy_unknown=1), VRAM/verdict untouched
 	SetHostDevicesState(hostID int64, state string, ts int64) error
 	MarkDevicesProbeStale(hostID int64, now int64) error
 	MarkDeviceForeign(extID string, occupied bool, pidSummary string, ts int64) error

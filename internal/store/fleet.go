@@ -280,15 +280,17 @@ func (s *sqliteStore) UpsertDevice(d Device) (int64, error) {
 func scanDevice(row rowScanner) (*Device, error) {
 	var d Device
 	var tags string
-	var fenced, foreignOcc int
+	var fenced, foreignOcc, occUnknown int
 	var vramTotal, vramFree, cpuCores, memTotal, lastProbe sql.NullInt64
 	if err := row.Scan(&d.ID, &d.HostID, &d.DeviceKey, &d.ExtID, &d.Kind, &d.Model,
 		&d.Runtime, &vramTotal, &vramFree, &cpuCores, &memTotal, &tags,
-		&d.MaxConcurrent, &fenced, &d.State, &d.LastSeenPidSummary, &foreignOcc, &lastProbe); err != nil {
+		&d.MaxConcurrent, &fenced, &d.State, &d.LastSeenPidSummary, &foreignOcc,
+		&occUnknown, &lastProbe); err != nil {
 		return nil, err
 	}
 	d.Fenced = fenced != 0
 	d.ForeignOccupied = foreignOcc != 0
+	d.OccupancyUnknown = occUnknown != 0
 	if lastProbe.Valid {
 		v := lastProbe.Int64
 		d.LastProbeAt = &v
@@ -316,7 +318,7 @@ func scanDevice(row rowScanner) (*Device, error) {
 const deviceCols = `id, host_id, device_key, ext_id, kind, model, runtime,
 	vram_total_mb, vram_free_mb, cpu_cores, mem_total_mb, tags,
 	max_concurrent, fenced, state, last_seen_pid_summary, foreign_occupied,
-	last_probe_at`
+	occupancy_unknown, last_probe_at`
 
 func (s *sqliteStore) ListDevices() ([]Device, error) {
 	rows, err := s.db.Query(`SELECT ` + deviceCols + ` FROM device ORDER BY id`)
@@ -336,13 +338,23 @@ func (s *sqliteStore) ListDevices() ([]Device, error) {
 }
 
 func (s *sqliteStore) SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary string, ts int64) error {
-	// Issue #94: the probe timestamp lands on the DEVICE row too (migration
-	// 004), so the scheduler can age the occupancy verdict per card, not
-	// just per host.
+	// The probe answered at ts even when the occupancy verdict is unknown
+	// (issue #9 follow-up: issue #94 made this call conditional on the
+	// verdict, so a host with a permanently-hung --showpids kept 20h-old
+	// VRAM stamps while its HOST stamp advanced — every gate that needs
+	// fresh VRAM (issue #7 submit ceiling, #6 idle-ceiling) then abstained
+	// and impossible specs sailed through). Stamps now always advance.
+	// vramFreeMB nil keeps the last reading (the card did not report one
+	// this tick). occupancy_unknown flips per outcome: SetDeviceProbe
+	// records a KNOWN verdict (clears the unknown flag — MarkDeviceForeign
+	// has already written the occupied/clean side); SetDeviceProbeUnknown
+	// records an UNKNOWN one. The tri-state (occupied / clean / unknown)
+	// thus survives restarts — the axis the #6/#7 gates abstain on.
 	res, err := s.execRetry(`UPDATE device SET
-			vram_free_mb = ?, last_seen_pid_summary = ?, state = 'ok', last_probe_at = ?
-		WHERE ext_id = ?`,
-		vramFreeMB, pidSummary, ts, extID)
+			vram_free_mb = COALESCE(?, vram_free_mb), last_probe_at = ?, state = 'ok',
+			occupancy_unknown = 0
+			WHERE ext_id = ?`,
+		vramFreeMB, ts, extID)
 	if err != nil {
 		return fmt.Errorf("store: SetDeviceProbe(%q): %w", extID, err)
 	}
@@ -350,6 +362,28 @@ func (s *sqliteStore) SetDeviceProbe(extID string, vramFreeMB *int64, pidSummary
 		return fmt.Errorf("store: SetDeviceProbe(%q): no such device", extID)
 	}
 	// ts marks the probe time on the owning host as well.
+	_, _ = s.execRetry(`UPDATE host SET last_probe_at = ?
+		WHERE id = (SELECT host_id FROM device WHERE ext_id = ?)`, ts, extID)
+	return nil
+}
+
+// SetDeviceProbeUnknown stamps the probe age for a device whose occupancy
+// query could not answer (issue #9: hung GPU tool -> sentinel -> nil
+// verdict). VRAM and the stored verdict/summary are untouched (COALESCE
+// semantics); occupancy_unknown = 1 tells every admission gate this
+// device's free reading cannot yield an idle/dual-tenancy ceiling.
+// Unknown id -> error.
+func (s *sqliteStore) SetDeviceProbeUnknown(extID string, ts int64) error {
+	res, err := s.execRetry(`UPDATE device SET
+			last_probe_at = ?, state = 'ok', occupancy_unknown = 1
+			WHERE ext_id = ?`,
+		ts, extID)
+	if err != nil {
+		return fmt.Errorf("store: SetDeviceProbeUnknown(%q): %w", extID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("store: SetDeviceProbeUnknown(%q): no such device", extID)
+	}
 	_, _ = s.execRetry(`UPDATE host SET last_probe_at = ?
 		WHERE id = (SELECT host_id FROM device WHERE ext_id = ?)`, ts, extID)
 	return nil

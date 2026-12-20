@@ -95,10 +95,10 @@ func TestMigration007UpgradeKeepsRows(t *testing.T) {
 	if err := db2.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil {
 		t.Fatalf("read schema_version error = %v", err)
 	}
-	if version != "008" {
+	if version != "009" {
 		// Migration 008 (brief T) rides on top of the 007 rebuild; Open
 		// lands the DB at the newest schema version.
-		t.Fatalf("schema_version = %q, want %q", version, "008")
+		t.Fatalf("schema_version = %q, want %q", version, "009")
 	}
 	// The CHECK rejects policies outside the enum.
 	if _, err := db2.Exec(`UPDATE job SET foreign_policy = 'bogus' WHERE id = 1`); err == nil {
