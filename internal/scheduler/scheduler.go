@@ -556,6 +556,10 @@ type fitOutcome struct {
 	// diagnostics for reason classification:
 	sawFenced     bool // viable-by-VRAM device exists but is fenced
 	sawLeased     bool // viable-by-VRAM device exists but is leased/at max_concurrent
+	// leasedExt names the FIRST sawLeased device (issue #10): the actual
+	// slot/lease conflict, which on a mixed fleet is often not the
+	// largest-VRAM candidate the generic bestExt tracks.
+	leasedExt string
 	sawForeign    bool // viable-by-VRAM device exists but has FRESH foreign occupancy
 	sawProbeStale bool // viable-by-VRAM device exists with foreign occupancy whose probe data is stale/unknown (issue #94)
 	sawForeignFit bool // policy=fit: viable device has FRESH foreign occupancy but free minus margin is short
@@ -709,6 +713,9 @@ func (f *fleet) fit(j *store.Job) fitOutcome {
 				}
 			case f.lease[d.ExtID] || f.jobUse[d.ExtID] >= d.MaxConcurrent:
 				out.sawLeased = true
+				if out.leasedExt == "" {
+					out.leasedExt = d.ExtID
+				}
 			default:
 				freeForJob = append(freeForJob, d.ExtID)
 			}

@@ -166,16 +166,29 @@ func (s *Scheduler) fitRefusalDetail(f *fleet, j *store.Job, out fitOutcome, rea
 	case reason == "fenced":
 		return fmt.Sprintf("%s: only candidate %s (%dMB free) is fenced", req, bestExt, bestFree)
 	case reason == "blocked_by_lease":
-		if l, ok := s.holdingLease(bestExt); ok {
+		// Issue #10: name the device that CAUSED the conflict (the first
+		// sawLeased candidate — leased or slot-exhausted), not the
+		// largest-VRAM candidate. For an arch-pinned job on a mixed
+		// fleet the biggest card often cannot host the job at all;
+		// printing it with "0/1 slots" reads as self-contradiction.
+		ext := out.leasedExt
+		if ext == "" {
+			ext = bestExt
+		}
+		dev := f.byExt(ext)
+		if l, ok := s.holdingLease(ext); ok {
 			detail := fmt.Sprintf("%s: candidate %s (%dMB free) is held by lease %d (holder %s, tags %v)",
-				req, bestExt, bestFree, l.ID, l.Holder, l.Tags)
-			if bestDev.LastSeenPidSummary != "" {
-				detail += fmt.Sprintf(" (foreign pids: %s)", bestDev.LastSeenPidSummary)
+				req, ext, bestFree, l.ID, l.Holder, l.Tags)
+			if dev != nil && dev.LastSeenPidSummary != "" {
+				detail += fmt.Sprintf(" (foreign pids: %s)", dev.LastSeenPidSummary)
 			}
 			return detail
 		}
-		return fmt.Sprintf("%s: candidate %s (%dMB free) is at max_concurrent (%d/%d job slots in use)",
-			req, bestExt, bestFree, f.jobUse[bestExt], bestDev.MaxConcurrent)
+		if dev != nil {
+			return fmt.Sprintf("%s: candidate %s (%dMB free) is at max_concurrent (%d/%d job slots in use)",
+				req, ext, bestFree, f.jobUse[ext], dev.MaxConcurrent)
+		}
+		return fmt.Sprintf("%s: candidate %s (%dMB free) is at max_concurrent", req, ext, bestFree)
 	default:
 		return fmt.Sprintf("%s: %d viable gpu slot(s) exist but no device set can host the job (best %s has %dMB free)",
 			req, viable, bestExt, bestFree)

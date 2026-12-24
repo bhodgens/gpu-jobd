@@ -485,3 +485,16 @@ func unionTags(a, b []string) []string {
 	out = append(out, a...)
 	return append(out, b...)
 }
+
+// byExt returns the device row for extID across the whole registry, or
+// nil when absent. Used by the refusal-detail renderers to pull the
+// CONFLICTED device's fields (issue #10) rather than the generic
+// largest-VRAM candidate.
+func (f *fleet) byExt(extID string) *store.Device {
+	for i := range f.allGpus {
+		if f.allGpus[i].ExtID == extID {
+			return &f.allGpus[i]
+		}
+	}
+	return nil
+}
