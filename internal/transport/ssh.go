@@ -209,9 +209,19 @@ func remoteLogPath(p string) string {
 
 // Launch starts cmd detached on h, appending output to logPath, records
 // the done-marker (<logPath>.done with "exit=<n>"), and returns the
-// remote pid:
+// remote pid. On Linux hosts with systemd available the wrapper runs
+// inside a transient systemd scope (issue #10-class escapees: a
+// grandchild that setsids out of the wrapper's process group still
+// stays in the scope's cgroup, so the post-exit sweep reaches it; the
+// bare setsid group missed the strata/llama-server escapees twice).
+// macOS hosts (no systemd) fall back to the historical setsid nohup
+// shape.
 //
-//	mkdir -p <dir> && setsid nohup bash -c '<cmd>; echo exit=$? > <done>' >> <log> 2>&1 & echo $!
+//	sb ... systemd-run --scope --unit=jobd-<logbase> setsid nohup bash -c '...' >> log 2>&1 & echo $!
+//
+// The scope is --scope (not --unit service): it tracks the process tree
+// without needing a unit-file directory, and systemd retires it when the
+// last process exits.
 //
 // Detachment guarantees the job survives a dropped broker connection; the
 // marker removes the "gone without exit code" race in Poll.
@@ -219,9 +229,17 @@ func (s *SSH) Launch(ctx context.Context, h HostRef, cmd, logPath string) (int, 
 	remotePath := remoteLogPath(logPath)
 	donePath := remotePath + ".done"
 	logDir := remotePath[:strings.LastIndex(remotePath, "/")]
+	// Issue #10-class escapee containment: when systemd is present, run
+	// the wrapper inside a transient scope whose cgroup holds every
+	// descendant even if it setsids into a new process group (twice-
+	// observed leak: hy4/strata llama-server survived the process-group
+	// sweep and squatted a GPU for hours). Scope name derives from the
+	// log base (stable per job); PID1 garbage-collects empty scopes.
+	// systemd-absent hosts (macOS) keep the historical bare setsid path:
+	// SB evaluates empty and the command degrades 1:1.
 	remote := fmt.Sprintf(
-		"mkdir -p %q && command -v setsid >/dev/null && SETSID=setsid || SETSID=; $SETSID nohup bash -c '%s; echo exit=$? > %s' >> %s 2>&1 & echo $!",
-		logDir, strings.ReplaceAll(cmd, "'", `'\''`), donePath, remotePath)
+		"mkdir -p %q && SB=; command -v systemd-run >/dev/null 2>&1 && systemctl -q is-system-running 2>/dev/null && SB=\"systemd-run --scope --quiet --unit=jobd-%s\"; command -v setsid >/dev/null && SETSID=setsid || SETSID=; $SB $SETSID nohup bash -c '%s; echo exit=$? > %s' >> %s 2>&1 & echo $!",
+		logDir, logBaseName(remotePath), strings.ReplaceAll(cmd, "'", `'\''`), donePath, remotePath)
 	out, err := s.run(ctx, h, remote)
 	if err != nil {
 		return 0, err
@@ -231,6 +249,18 @@ func (s *SSH) Launch(ctx context.Context, h HostRef, cmd, logPath string) (int, 
 		return 0, fmt.Errorf("transport: launch on %s: cannot parse pid from %q: %w", h.SSHTarget, out, err)
 	}
 	return pid, nil
+}
+
+// logBaseName extracts the log file's base (no extension) for use as a
+// systemd scope unit name: jobd-1042, jobd-dbg99, ... Scope unit names
+// allow [A-Za-z0-9:._@-]; digits-only leading names are prefixed by
+// systemd themselves, and the jobd- prefix already satisfies that.
+func logBaseName(remotePath string) string {
+	base := remotePath[strings.LastIndex(remotePath, "/")+1:]
+	if dot := strings.Index(base, "."); dot > 0 {
+		base = base[:dot]
+	}
+	return base
 }
 
 // Poll determines job state. Order is race-mandated (docs/transport.md):
@@ -284,15 +314,43 @@ func (s *SSH) ReadLog(ctx context.Context, h HostRef, logPath string, offset int
 // wrapper. A group that is already fully dead makes kill report "no such
 // process"; that is not an error for cleanup purposes, so the command ends
 // with `; true` and only a transport-level failure surfaces.
+// killGroupEscapeeSweep builds the cgroup-aware escapee signal command
+// (issue #10): signal every process left in any jobd-*.scope cgroup,
+// across unified and legacy cgroup layouts, tolerating missing scopes.
+// Extracted for the shape gate in launch_scope_test.go.
+func killGroupEscapeeSweep(sig string) string {
+	num, _ := signalNumber(sig)
+	return fmt.Sprintf(
+		"for cg in /sys/fs/cgroup/system.slice/jobd-*.scope /sys/fs/cgroup/jobd-*.scope; do "+
+			"[ -f \"$cg/cgroup.procs\" ] || continue; "+
+			"while read -r p; do kill -%d \"$p\" 2>/dev/null; done < \"$cg/cgroup.procs\"; "+
+			"done; true", num)
+}
+
 func (s *SSH) KillGroup(ctx context.Context, h HostRef, pgid int, sig string) error {
 	num, ok := signalNumber(sig)
-	if !ok {
-		return fmt.Errorf("transport: unsupported signal %q", sig)
+	if err := func() error {
+		if !ok {
+			return fmt.Errorf("transport: unsupported signal %q", sig)
+		}
+		_, err := s.run(ctx, h, fmt.Sprintf("kill -%d -%d 2>/dev/null; true", num, pgid))
+		if err != nil {
+			return fmt.Errorf("transport: kill group %d on %s: %w", pgid, h.SSHTarget, err)
+		}
+		return nil
+	}(); err != nil {
+		return err
 	}
-	_, err := s.run(ctx, h, fmt.Sprintf("kill -%d -%d 2>/dev/null; true", num, pgid))
-	if err != nil {
-		return fmt.Errorf("transport: kill group %d on %s: %w", pgid, h.SSHTarget, err)
-	}
+	// Issue #10-class escapee sweep: with the transient-scope launch,
+	// setsid-escaped grandchildren share the job's cgroup even though
+	// they left the process group. pkill with --parent is group-blind;
+	// instead signal every remaining process whose cgroup names this
+	// job's scope. systemd puts the scope's pids in
+	// /sys/fs/cgroup/system.slice/jobd-<base>.scope/{cgroup.procs,v1}.
+	// Best-effort: an empty/missing scope file means no escapees; the
+	// `2>/dev/null; true` tail keeps a missing-cgroup host (macOS, plain
+	// setsid fallback) from erroring.
+	_, _ = s.run(ctx, h, killGroupEscapeeSweep(sig))
 	return nil
 }
 
