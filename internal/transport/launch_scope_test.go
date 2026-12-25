@@ -18,25 +18,32 @@ func execParseSh(s string) error {
 
 func TestLaunchCommandUsesSystemdScopeWhenAvailable(t *testing.T) {
 	// Shape check on Launch: the emitted remote string must (a) probe for
-	// systemd-run + a running system bus, (b) build the SB prefix with a
-	// jobd-<base> scope unit, (c) keep the setsid+nohup+done-marker tail
-	// intact for systemd-absent hosts. Re-derived here via the same shape
-	// Launch emits (the composed line is executed on targets, so sh -n is
-	// proven in TestKillGroupEscapeeSweepShape's parse pattern).
+	// systemd-run + a running system bus at the USER level (--user: a
+	// system-level scope needs polkit interactive auth for non-root and
+	// broke every socrates launch — jobs 1077-1093), (b) build the SB
+	// prefix with a jobd-probe availability probe before use, (c) keep
+	// the setsid+nohup+done-marker tail intact, and (d) pass the payload
+	// as a script FILE (no nested quoting), falling back to the bare
+	// setsid shape when the probe fails.
 	remote := launchRemoteShape("/home/b/.gpu-jobd/logs/1042.log", "/home/b/.gpu-jobd/logs/1042.log.done", "echo hi")
 	for _, want := range []string{
 		"command -v systemd-run",
-		"systemctl -q is-system-running",
+		"systemd-run --user --scope --quiet --unit=jobd-probe-1042 true",
 		"--scope --quiet --unit=jobd-1042",
-		"$SB $SETSID nohup bash -c",
-		"echo exit=$? > /home/b/.gpu-jobd/logs/1042.log.done",
+		"$SB $SETSID nohup bash -c 'bash",
+		"echo exit=$? > '/home/b/.gpu-jobd/logs/1042.log.done'",
 	} {
 		if !strings.Contains(remote, want) {
 			t.Errorf("launch remote lacks %q:\n%s", want, remote)
 		}
 	}
-	if strings.Contains(remote, "systemd-run --scope") && !strings.Contains(remote, "SB=\"systemd-run") {
-		t.Errorf("SB prefix not conditionally set:\n%s", remote)
+	// The system-manager variant must never appear (issue: polkit auth).
+	if strings.Contains(remote, "systemd-run --scope") && !strings.Contains(remote, "systemd-run --user") {
+		t.Errorf("system-level systemd-run present (needs polkit auth):\n%s", remote)
+	}
+	// Script-file payload, not nested -c quoting of the raw cmd.
+	if !strings.Contains(remote, "bash '/home/b/.gpu-jobd/logs/1042.sh'") {
+		t.Errorf("payload not launched as script file:\n%s", remote)
 	}
 }
 
@@ -68,7 +75,15 @@ func TestKillGroupEscapeeSweepShape(t *testing.T) {
 
 func launchRemoteShape(logPath, donePath, cmd string) string {
 	logDir := logPath[:strings.LastIndex(logPath, "/")]
-	return "mkdir -p \"" + logDir + "\" && SB=; command -v systemd-run >/dev/null 2>&1 && systemctl -q is-system-running 2>/dev/null && SB=\"systemd-run --scope --quiet --unit=jobd-" +
-		logBaseName(logPath) + "\"; command -v setsid >/dev/null && SETSID=setsid || SETSID=; $SB $SETSID nohup bash -c '" +
-		strings.ReplaceAll(cmd, "'", `'\''`) + "; echo exit=$? > " + donePath + "' >> " + logPath + " 2>&1 & echo $!"
+	base := logBaseName(logPath)
+	payload := logDir + "/" + base + ".sh"
+	return "mkdir -p \"" + logDir + "\" && printf '%s\\n' '" +
+		strings.ReplaceAll(cmd, "'", `'\''`) + "' > '" + payload + "' && chmod +x '" + payload + "' && " +
+		"SB=; command -v systemd-run >/dev/null 2>&1 && " +
+		"XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:$XDG_RUNTIME_DIR/bus " +
+		"systemd-run --user --scope --quiet --unit=jobd-probe-" + base + " true 2>/dev/null && " +
+		"SB=\"systemd-run --user --scope --quiet --unit=jobd-" + base + "\"; " +
+		"command -v setsid >/dev/null && SETSID=setsid || SETSID=; " +
+		"if [ -n \"$SB\" ]; then XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:$XDG_RUNTIME_DIR/bus " +
+		"$SB $SETSID nohup bash -c 'bash '" + payload + "'; echo exit=$? > '" + donePath + "'' >> " + logPath + " 2>&1 & else $SETSID nohup bash -c 'bash " + payload + "; echo exit=$? > " + donePath + "' >> " + logPath + " 2>&1 & fi; echo $!"
 }

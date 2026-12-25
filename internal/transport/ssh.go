@@ -229,17 +229,29 @@ func (s *SSH) Launch(ctx context.Context, h HostRef, cmd, logPath string) (int, 
 	remotePath := remoteLogPath(logPath)
 	donePath := remotePath + ".done"
 	logDir := remotePath[:strings.LastIndex(remotePath, "/")]
-	// Issue #10-class escapee containment: when systemd is present, run
-	// the wrapper inside a transient scope whose cgroup holds every
-	// descendant even if it setsids into a new process group (twice-
-	// observed leak: hy4/strata llama-server survived the process-group
-	// sweep and squatted a GPU for hours). Scope name derives from the
-	// log base (stable per job); PID1 garbage-collects empty scopes.
-	// systemd-absent hosts (macOS) keep the historical bare setsid path:
-	// SB evaluates empty and the command degrades 1:1.
+	base := logBaseName(remotePath)
+	// Issue #10-class escapee containment, with the 1077 hotfix lesson:
+	// a SYSTEM-level `systemd-run --scope` needs polkit interactive auth
+	// for non-root and broke EVERY launch on socrates (system state
+	// flipped degraded->running between ticks, so the availability probe
+	// passed at deploy time and failed in production). The --user manager
+	// needs no auth, but non-login ssh sessions may lack the bus env, and
+	// some hosts lack a user manager entirely. So: write the payload to a
+	// script file (no quoting duplication), probe --user scope with a
+	// one-shot true, and fall back to the historical bare setsid shape on
+	// ANY probe failure. Fail-open, always.
 	remote := fmt.Sprintf(
-		"mkdir -p %q && SB=; command -v systemd-run >/dev/null 2>&1 && systemctl -q is-system-running 2>/dev/null && SB=\"systemd-run --scope --quiet --unit=jobd-%s\"; command -v setsid >/dev/null && SETSID=setsid || SETSID=; $SB $SETSID nohup bash -c '%s; echo exit=$? > %s' >> %s 2>&1 & echo $!",
-		logDir, logBaseName(remotePath), strings.ReplaceAll(cmd, "'", `'\''`), donePath, remotePath)
+		"mkdir -p %q && printf '%%s\\n' %s > %q && chmod +x %q && "+
+			"SB=; command -v systemd-run >/dev/null 2>&1 && "+
+			"XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:$XDG_RUNTIME_DIR/bus "+
+			"systemd-run --user --scope --quiet --unit=jobd-probe-%s true 2>/dev/null && "+
+			"SB=\"systemd-run --user --scope --quiet --unit=jobd-%s\"; "+
+			"command -v setsid >/dev/null && SETSID=setsid || SETSID=; "+
+			"if [ -n \"$SB\" ]; then XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:$XDG_RUNTIME_DIR/bus "+
+			"$SB $SETSID nohup bash -c 'bash %q; echo exit=$? > %q' >> %s 2>&1 & else $SETSID nohup bash -c 'bash %q; echo exit=$? > %q' >> %s 2>&1 & fi; echo $!",
+		logDir, remoteShellQuote(cmd), logDir+"/"+base+".sh", logDir+"/"+base+".sh",
+		base, base,
+		logDir+"/"+base+".sh", donePath, remotePath, logDir+"/"+base+".sh", donePath, remotePath)
 	out, err := s.run(ctx, h, remote)
 	if err != nil {
 		return 0, err
@@ -249,6 +261,13 @@ func (s *SSH) Launch(ctx context.Context, h HostRef, cmd, logPath string) (int, 
 		return 0, fmt.Errorf("transport: launch on %s: cannot parse pid from %q: %w", h.SSHTarget, out, err)
 	}
 	return pid, nil
+}
+
+// remoteShellQuote POSIX single-quotes s for embedding in a remote sh
+// command (launch payload file paths; namespaced remote-* to avoid
+// clashing with the scheduler package's argv quoter of the same purpose).
+func remoteShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // logBaseName extracts the log file's base (no extension) for use as a
