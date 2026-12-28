@@ -149,14 +149,50 @@ func autoDeviceTags(d store.Device, probeArch string) []string {
 // dropped (they are probe-owned and re-derived every probe), operator
 // tags survive untouched, and the new auto tags are appended in
 // arch/runtime/model order. Deterministic (no map iteration).
-func mergeAutoTags(stored []string, d store.Device, probeArch string) []string {
+// mergeAutoTags reconciles stored tags with the fresh probe (issue #11):
+// auto-owned tags (arch:/runtime:/model:) are replaced wholesale, and —
+// when the probe's model CHANGED from the stored row — operator tags that
+// name a different known capability (model slugs or arches from
+// modelArch) are purged too. Those become lies on a slot-swap: after a
+// reboot renumbered borg, the 512MB iGPU inherited card0's `r9700`/
+// `gfx1201` labels and advertised itself as a card it is not. Tags that
+// are neither auto nor capability-implying (free-form operator labels
+// like `prod` or `gh87-ladder`) always survive. Fresh hardware where the
+// model is UNCHANGED keeps every operator tag — normal re-probes never
+// purge.
+func mergeAutoTags(stored []string, d store.Device, probeArch string, modelChanged bool) []string {
 	out := make([]string, 0, len(stored)+3)
 	for _, t := range stored {
-		if !isAutoTag(t) {
-			out = append(out, t)
+		if isAutoTag(t) {
+			continue
 		}
+		if modelChanged && namesForeignCapability(t, d) {
+			continue
+		}
+		out = append(out, t)
 	}
 	return append(out, autoDeviceTags(d, probeArch)...)
+}
+
+// namesForeignCapability reports whether an operator tag names a KNOWN
+// capability (model slug or arch from modelArch) that the device's fresh
+// probe contradicts — i.e. the tag describes hardware this device is not.
+// Free-form labels (queue names, experiment ids) never match a known
+// capability and always survive.
+func namesForeignCapability(tag string, d store.Device) bool {
+	lower := strings.ToLower(strings.TrimSpace(tag))
+	newArch := deviceArch(d)
+	for _, rule := range modelArch {
+		slugArch := rule.arch
+		if lower == rule.substr || lower == slugArch ||
+			lower == "model:"+rule.substr || lower == "arch:"+slugArch {
+			// Tag names the OLD capability: foreign when the fresh probe
+			// derives a DIFFERENT arch for this device (or derives none —
+			// an unknown-model device certainly is not the named card).
+			return newArch == "" || newArch != slugArch
+		}
+	}
+	return false
 }
 
 // isAutoTag reports whether a tag is probe-owned (auto: prefix).

@@ -223,15 +223,22 @@ func (s *Scheduler) RegisterHostCtx(ctx context.Context, h store.Host) error {
 		}
 		if auto := autoDeviceTags(dev, r.Arch); len(auto) > 0 {
 			var stored []string
+			var modelChanged bool
 			if existing, derr := s.st.ListDevices(); derr == nil {
 				for _, e := range existing {
 					if e.HostID == id && e.DeviceKey == r.Key {
 						stored = e.Tags
+						// Issue #11: a model change means the slot swapped
+						// hardware (reboot renumbered borg after its R9700
+						// vanished). Capability-implying operator tags from
+						// the old card are purged inside mergeAutoTags.
+						modelChanged = e.Model != "" &&
+							!strings.EqualFold(e.Model, r.Model)
 						break
 					}
 				}
 			}
-			dev.Tags = mergeAutoTags(stored, dev, r.Arch)
+			dev.Tags = mergeAutoTags(stored, dev, r.Arch, modelChanged)
 		}
 		if _, err := s.st.UpsertDevice(dev); err != nil {
 			return fmt.Errorf("scheduler: RegisterHost(%s): device %s: %w", h.Name, r.Key, err)
